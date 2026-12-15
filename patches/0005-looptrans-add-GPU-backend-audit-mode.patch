@@ -1,0 +1,382 @@
+From 8d3f903e84b70b095091ccb4931292f394e99bf2 Mon Sep 17 00:00:00 2001
+From: looptrans-draft <draft@local>
+Date: Tue, 15 Dec 2026 23:39:47 +0800
+Subject: [PATCH 5/5] looptrans: add GPU backend audit mode
+
+- add --backend-audit to llama-looptrans-prof (supports_op matrix + JSON)
+- document Vulkan/CUDA migration audit results in LOOPTRANS.md
+
+Assisted-by: Pi
+---
+ LOOPTRANS.md                            |  34 ++++
+ tools/looptrans-prof/looptrans-prof.cpp | 240 +++++++++++++++++++++++-
+ 2 files changed, 272 insertions(+), 2 deletions(-)
+
+diff --git a/LOOPTRANS.md b/LOOPTRANS.md
+index c39ebe2..29e4fca 100644
+--- a/LOOPTRANS.md
++++ b/LOOPTRANS.md
+@@ -408,3 +408,37 @@ CPU（`-t 8 -ngl 0`，1960 token prompt，`-c 2048 -b 512 -ub 512`，`hard_greed
+ 
+ 
+ 
++---
++## 11. 非 KV 方向：GPU 后端 / CUDA 迁移审计
++
++`llama-looptrans-prof` 新增 `--backend-audit`：在每个图节点 evaluator callback 中枚举当前构建的所有 backend device，记录节点实际 buffer device 与 `ggml_backend_dev_supports_op()` 结果，输出 op 级支持矩阵、非 CPU 不支持签名、以及 JSON `backend_audit` 段。
++
++```bash
++# Vulkan 全模式支持审计（本机）
++for m in canonical soft soft_st hard_greedy committed; do
++  extra=""; [ "$m" = committed ] && extra="--depth 2,3,2"
++  ./build-vulkan/bin/llama-looptrans-prof -m /tmp/looptrans-v2-real-bf16.gguf \
++    --chat -p "Solve 16 + 18." -n 2 --mode $m $extra --granularity none \
++    --ngl 99 --backend-audit --json /tmp/audit_vk_$m.json
++done
++# 迁移到 Jetson/CUDA 后同样命令换 build-cuda：
++# cmake -B build-cuda -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=87 -DLLAMA_BUILD_SERVER=OFF ...
++```
++
++实测（真实 step-602 BF16 权重，Intel Arc Vulkan0）：
++
++- 5 种模式 + `--seqs 2` 全部通过：union ops = 28，**Non-CPU unsupported = 0**；
++- 所有计算算子均在 Vulkan0：`MUL_MAT`、`GATED_DELTA_NET`、`SSM_CONV`、`FLASH_ATTN_EXT`、`ROPE`、`UNARY`、`GLU`、`RMS_NORM`、`GET_ROWS`、`SET_ROWS`、`SCALE`、`FILL`、`CPY`、`CONCAT` 等；
++- `graph_summary` 中仅剩少量 CPU 节点（canonical 3 / soft 6 / hard_greedy 8）：输入 embedding `GET_ROWS`（主机 embedding 行）和零尺寸 `rs_s_copy` 元数据 view/reshape，无计算算子回退；
++- `hard_greedy`/soft 的 `GATED_DELTA_NET`、`SSM_CONV` 在 Vulkan 上均支持 F32；审计同时确认了参数形状。
++
++静态 CUDA 审计（本机无 CUDA toolchain，按 `ggml/src/ggml-cuda/ggml-cuda.cu` 的 `ggml_backend_cuda_device_supports_op` 与审计到的类型/形状核对）：
++
++- 28 个 union ops 在 CUDA 均有支持路径，包括 `SSM_CONV`、`GATED_DELTA_NET`、`GLU`、`UNARY`（含 STEP/SIGMOID/SOFTPLUS）、`SCALE`（含 BF16 + bias）、`SET_ROWS`（I32/I64 索引）、`ROPE`、`FLASH_ATTN_EXT`；
++- `SSM_CONV` 约束 `src0->ne[1] % 128 == 0`：LoopTrans `conv_channels=6144` 满足；
++- `GATED_DELTA_NET` 约束 q/k 同 stride：`q_conv/k_conv` 从 `conv_qkv_mix` 同 stride 切片（L2 norm 后形状/步长一致）满足；
++- `FLASH_ATTN_EXT`：head_dim=256、K/V=F16、Q=F32，CUDA kernel 列表包含 dim 256（Jetson Orin sm_87 可走 F16 MMA/tile 路径）；
++- BF16 权重 `MUL_MAT(bf16 x f32 -> f32)`：CUDA 要求结果 F32、src0 BF16 在当前 device 可用；NVIDIA 侧要求 compute capability >= Ampere（Orin sm_87 满足；更老的 Jetson 需改用 F16/Q8_0 权重）；
++- 未使用 ARANGE；动态输入 `lt_dynamic/lt_depth` 通过 `ggml_set_input` 注入；`lt_scratch` 用 `ggml_backend_dev_buffer_type(dev)` 分配，后端无关。
++
++下一步 GPU 侧观察（来自 `--granularity sub` decode，Vulkan）：`ffn` 29.6%、`lm_head` 15.9%、`gdn_proj` 15.4%、`gdn_recr` 8.9%、`gdn_out` 7.1%、`attn_norm_rope` 5.6%（每步 4.73 ms，小算子/launch 开销明显）、动态 staged 图 `alloc` 约 2.05 ms/token、图 `reused=0/15`。
+diff --git a/tools/looptrans-prof/looptrans-prof.cpp b/tools/looptrans-prof/looptrans-prof.cpp
+index f5b0445..a913791 100644
+--- a/tools/looptrans-prof/looptrans-prof.cpp
++++ b/tools/looptrans-prof/looptrans-prof.cpp
+@@ -79,6 +79,16 @@ struct node_sample {
+     int64_t     max_us   = 0;
+ };
+ 
++struct backend_audit_entry {
++    std::string name;
++    std::string op;
++    std::string dims;
++    std::string types;
++    int64_t     count = 0;
++    std::map<std::string, int64_t> actual;   // backend name -> nodes
++    std::map<std::string, bool>    support;  // device name  -> supports_op
++};
++
+ struct phase_accum {
+     int64_t n_steps         = 0;
+     int64_t n_tokens        = 0;
+@@ -135,6 +145,10 @@ struct prof_state {
+     bool                     check_nan = false;
+     bool                     kv_hotspot = false;
+     bool                     kv_unified = false;
++    bool                     backend_audit = false;
++    std::vector<ggml_backend_dev_t> audit_devs;
++    std::vector<std::string>        audit_dev_names;
++    std::map<std::string, backend_audit_entry> audit_entries;
+ 
+     bool                     phase_active = false;
+     bool                     is_decode    = false;
+@@ -372,9 +386,55 @@ static std::string format_dims(const ggml_tensor * t) {
+     return buf;
+ }
+ 
++static void backend_audit_record(prof_state * st, ggml_tensor * t) {
++    const char * op_name = ggml_op_name(t->op);
++    const std::string op = op_name ? op_name : "UNKNOWN";
++    const std::string dims = format_dims(t);
++    const char * sn0 = t->src[0] ? ggml_type_name(t->src[0]->type) : "-";
++    const char * sn1 = t->src[1] ? ggml_type_name(t->src[1]->type) : "-";
++    const char * sn2 = t->src[2] ? ggml_type_name(t->src[2]->type) : "-";
++    const std::string types = std::string(sn0) + "/" + sn1 + "/" + sn2 + "->" + ggml_type_name(t->type);
++    const std::string key = op + "|" + types + "|" + dims;
++
++    auto & e = st->audit_entries[key];
++    if (e.count == 0) {
++        e.name  = ggml_get_name(t) ? ggml_get_name(t) : "";
++        e.op    = op;
++        e.dims  = dims;
++        e.types = types;
++        for (size_t i = 0; i < st->audit_devs.size(); ++i) {
++            e.support[st->audit_dev_names[i]] = ggml_backend_dev_supports_op(st->audit_devs[i], t);
++        }
++    }
++    e.count++;
++
++    std::string actual = "unassigned";
++    if (t->buffer != nullptr) {
++        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
++        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
++        if (dev != nullptr) {
++            const char * dn = ggml_backend_dev_name(dev);
++            actual = dn ? dn : "unknown-device";
++        } else {
++            actual = ggml_backend_buffer_name(t->buffer);
++        }
++    }
++    e.actual[actual]++;
++}
++
+ static bool cb_eval_prof(struct ggml_tensor * t, bool ask, void * user_data) {
+     auto * st = static_cast<prof_state *>(user_data);
+-    if (!st || !st->phase_active || st->gran == GRAN_NONE) {
++    if (!st) {
++        return false;
++    }
++    if (st->backend_audit) {
++        if (ask) {
++            return true;
++        }
++        backend_audit_record(st, t);
++        return true;
++    }
++    if (!st->phase_active || st->gran == GRAN_NONE) {
+         return false;
+     }
+ 
+@@ -979,6 +1039,131 @@ static void print_kv_hotspot_tables(
+     (void) sched;
+ }
+ 
++static void print_backend_audit(const prof_state & prof) {
++    if (!prof.backend_audit) {
++        return;
++    }
++    std::printf("\n=== Backend Audit ===\n");
++    std::printf("devices (%zu):", prof.audit_dev_names.size());
++    bool has_accel = false;
++    for (const auto & dn : prof.audit_dev_names) {
++        std::printf(" %s", dn.c_str());
++        if (dn != "CPU") {
++            has_accel = true;
++        }
++    }
++    std::printf("\n");
++
++    struct op_summary {
++        int64_t nodes = 0;
++        std::map<std::string, int64_t> actual;
++        std::map<std::string, bool> support_all;
++    };
++    std::map<std::string, op_summary> ops;
++    int64_t total_nodes = 0;
++    for (const auto & kv : prof.audit_entries) {
++        const auto & e = kv.second;
++        total_nodes += e.count;
++        auto & os = ops[e.op];
++        os.nodes += e.count;
++        for (const auto & a : e.actual) {
++            os.actual[a.first] += a.second;
++        }
++        for (const auto & s : e.support) {
++            auto it = os.support_all.find(s.first);
++            if (it == os.support_all.end()) {
++                os.support_all[s.first] = s.second;
++            } else {
++                it->second = it->second && s.second;
++            }
++        }
++    }
++    std::printf("audited nodes: %lld, unique signatures: %zu, unique ops: %zu\n",
++            (long long) total_nodes, prof.audit_entries.size(), ops.size());
++
++    std::vector<std::pair<int64_t, std::string>> op_rows;
++    for (const auto & kv : ops) {
++        op_rows.emplace_back(kv.second.nodes, kv.first);
++    }
++    std::sort(op_rows.begin(), op_rows.end(), [](const auto & a, const auto & b) {
++        if (a.first != b.first) return a.first > b.first;
++        return a.second < b.second;
++    });
++    std::printf("\n%-20s %8s %-30s %s\n", "op", "nodes", "actual_backends", "supports");
++    for (const auto & row : op_rows) {
++        const auto & os = ops[row.second];
++        std::string act;
++        for (const auto & a : os.actual) {
++            if (!act.empty()) act += ",";
++            act += a.first + ":" + std::to_string(a.second);
++        }
++        std::string sup;
++        for (const auto & dn : prof.audit_dev_names) {
++            auto it = os.support_all.find(dn);
++            const bool ok = (it == os.support_all.end()) ? false : it->second;
++            if (!sup.empty()) sup += " ";
++            sup += dn + "=" + (ok ? "Y" : "N");
++        }
++        std::printf("%-20s %8lld %-30s %s\n", row.second.c_str(), (long long) row.first, act.c_str(), sup.c_str());
++    }
++
++    std::vector<const backend_audit_entry *> cpu_entries;
++    std::vector<const backend_audit_entry *> unsup_entries;
++    for (const auto & kv : prof.audit_entries) {
++        const auto & e = kv.second;
++        if (has_accel && e.actual.count("CPU") > 0) {
++            cpu_entries.push_back(&e);
++        }
++        bool bad = false;
++        for (const auto & s : e.support) {
++            if (s.first != "CPU" && !s.second) {
++                bad = true;
++                break;
++            }
++        }
++        if (bad) {
++            unsup_entries.push_back(&e);
++        }
++    }
++    auto by_count = [](const backend_audit_entry * a, const backend_audit_entry * b) {
++        if (a->count != b->count) return a->count > b->count;
++        return a->op < b->op;
++    };
++    std::sort(cpu_entries.begin(), cpu_entries.end(), by_count);
++    std::sort(unsup_entries.begin(), unsup_entries.end(), by_count);
++
++    std::printf("\nCPU-assigned node signatures%s: %zu\n",
++            has_accel ? " (accelerator available)" : " (CPU-only run)", cpu_entries.size());
++    for (size_t i = 0; i < cpu_entries.size() && i < 80; ++i) {
++        const auto & e = *cpu_entries[i];
++        std::string act;
++        for (const auto & a : e.actual) {
++            if (!act.empty()) act += ",";
++            act += a.first + ":" + std::to_string(a.second);
++        }
++        std::printf("  %-18s %-24s %-28s count=%lld actual=%s example=%s\n",
++                e.op.c_str(), e.types.c_str(), e.dims.c_str(), (long long) e.count, act.c_str(), e.name.c_str());
++    }
++    if (cpu_entries.size() > 80) {
++        std::printf("  ... %zu more\n", cpu_entries.size() - 80);
++    }
++
++    std::printf("\nNon-CPU unsupported node signatures: %zu\n", unsup_entries.size());
++    for (size_t i = 0; i < unsup_entries.size() && i < 80; ++i) {
++        const auto & e = *unsup_entries[i];
++        std::string sup;
++        for (const auto & s : e.support) {
++            if (!sup.empty()) sup += " ";
++            sup += s.first + "=" + (s.second ? "Y" : "N");
++        }
++        std::printf("  %-18s %-24s %-28s count=%lld support=%s example=%s\n",
++                e.op.c_str(), e.types.c_str(), e.dims.c_str(), (long long) e.count, sup.c_str(), e.name.c_str());
++    }
++    if (unsup_entries.size() > 80) {
++        std::printf("  ... %zu more\n", unsup_entries.size() - 80);
++    }
++}
++
+ static void print_usage(const char * argv0) {
+     std::fprintf(stderr,
+         "usage: %s -m <model.gguf> [options]\n"
+@@ -1008,6 +1193,7 @@ static void print_usage(const char * argv0) {
+         "  --filter SUBSTR            filter nodes in op granularity\n"
+         "  --warmup W                 decode warmup steps before accumulating (default 0)\n"
+         "  --check-nan                check synced F32 tensors for NaN/Inf\n"
++        "  --backend-audit            audit graph ops against all backend devices (supports_op + actual backend)\n"
+         "  --trace-tokens             print per-token trace table (auto on if -n <= 32)\n"
+         "  --json PATH                write structured JSON report\n"
+         "  --dump-logits PATH         write raw F32 logits rows (prefill + decode, seq 0)\n",
+@@ -1038,6 +1224,7 @@ int main(int argc, char ** argv) {
+     std::string filter;
+     int warmup      = 0;
+     bool check_nan  = false;
++    bool backend_audit = false;
+     bool trace_tok  = false;
+     bool trace_tok_explicit = false;
+     bool no_fast_skip = false;
+@@ -1090,6 +1277,7 @@ int main(int argc, char ** argv) {
+         else if (!std::strcmp(argv[i], "--filter") && i + 1 < argc) filter = argv[++i];
+         else if (!std::strcmp(argv[i], "--warmup") && i + 1 < argc) warmup = std::max(0, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--check-nan")) check_nan = true;
++        else if (!std::strcmp(argv[i], "--backend-audit")) backend_audit = true;
+         else if (!std::strcmp(argv[i], "--trace-tokens")) { trace_tok = true; trace_tok_explicit = true; }
+         else if (!std::strcmp(argv[i], "--json") && i + 1 < argc) json_path = argv[++i];
+         else if (!std::strcmp(argv[i], "--dump-logits") && i + 1 < argc) logits_path = argv[++i];
+@@ -1195,6 +1383,16 @@ int main(int argc, char ** argv) {
+     prof.check_nan = check_nan;
+     prof.kv_hotspot = kv_hotspot;
+     prof.kv_unified = kv_unified;
++    prof.backend_audit = backend_audit;
++    if (backend_audit) {
++        const size_t n_dev = ggml_backend_dev_count();
++        for (size_t i = 0; i < n_dev; ++i) {
++            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
++            const char * dn = dev ? ggml_backend_dev_name(dev) : nullptr;
++            prof.audit_devs.push_back(dev);
++            prof.audit_dev_names.push_back(dn ? dn : "unknown");
++        }
++    }
+ 
+     prof.slots.resize((size_t) prof.sched.depth_max);
+     for (int32_t s = 0; s < prof.sched.depth_max; ++s) {
+@@ -1229,7 +1427,7 @@ int main(int argc, char ** argv) {
+     cparams.flash_attn_type = fa_type;
+     cparams.kv_unified      = kv_unified;
+     cparams.n_rs_seq        = (uint32_t) n_rs_seq;
+-    if (gran != GRAN_NONE) {
++    if (gran != GRAN_NONE || backend_audit) {
+         cparams.cb_eval           = cb_eval_prof;
+         cparams.cb_eval_user_data = &prof;
+     }
+@@ -1576,6 +1774,8 @@ int main(int argc, char ** argv) {
+         }
+     }
+ 
++    print_backend_audit(prof);
++
+     if (kv_hotspot) {
+         print_kv_memory_report(ctx, model, prof, kv_type_k, kv_type_v, rs_type_r, rs_type_s_val, fa_s.c_str(), n_seqs);
+     }
+@@ -1685,6 +1885,42 @@ int main(int argc, char ** argv) {
+             };
+         }
+ 
++        if (backend_audit) {
++            json ba_devs = json::array();
++            for (const auto & dn : prof.audit_dev_names) {
++                ba_devs.push_back(dn);
++            }
++            std::vector<const backend_audit_entry *> entries;
++            for (const auto & kv : prof.audit_entries) {
++                entries.push_back(&kv.second);
++            }
++            std::sort(entries.begin(), entries.end(), [](const backend_audit_entry * a, const backend_audit_entry * b) {
++                if (a->count != b->count) return a->count > b->count;
++                if (a->op != b->op) return a->op < b->op;
++                return a->name < b->name;
++            });
++            json ba_entries = json::array();
++            for (const auto * e : entries) {
++                json act = json::object();
++                for (const auto & a : e->actual) act[a.first] = a.second;
++                json sup = json::object();
++                for (const auto & s : e->support) sup[s.first] = s.second;
++                ba_entries.push_back({
++                    {"name", e->name},
++                    {"op", e->op},
++                    {"dims", e->dims},
++                    {"types", e->types},
++                    {"count", e->count},
++                    {"actual", act},
++                    {"support", sup},
++                });
++            }
++            j["backend_audit"] = {
++                {"devices", ba_devs},
++                {"entries", ba_entries},
++            };
++        }
++
+         write_phase_json(j["prefill"], prof.prefill, prof.sched);
+         write_phase_json(j["decode"],  prof.decode,  prof.sched);
+ 
+-- 
+2.34.1
+

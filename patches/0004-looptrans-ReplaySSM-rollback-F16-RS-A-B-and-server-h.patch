@@ -1,0 +1,1378 @@
+From 28389cd37ba198433c119678b7f75c16b842de90 Mon Sep 17 00:00:00 2001
+From: looptrans-draft <draft@local>
+Date: Tue, 15 Dec 2026 23:34:21 +0800
+Subject: [PATCH 4/5] looptrans: ReplaySSM rollback, F16 RS A/B, and server
+ hashed prefix cache
+
+- wire GDN/RS rs_rollback/rs_replay for looptrans and expose --n-rs-seq in profiler
+- add --rs-type/-r/-s (F32 default) with graph cast support for F16 recurrent state
+- add tools/looptrans/gdn_ab_test.py precision/KL A/B harness
+- server: global hashed block prefix cache, exact shared-prefix divergence
+  checkpoints, slot checkpoint dedup, and 256 MiB default budget
+- document RS, precision, and prefix cache work in LOOPTRANS.md
+
+Assisted-by: Pi
+---
+ LOOPTRANS.md                            | 143 ++++++++++++++++-
+ common/arg.cpp                          |  68 ++++++++
+ common/common.cpp                       |   6 +
+ common/common.h                         |   7 +
+ include/llama.h                         |   2 +
+ src/llama-arch.cpp                      |   1 +
+ src/llama-context.cpp                   |  13 +-
+ src/llama-graph.cpp                     |   7 +-
+ src/llama-memory.h                      |   2 +
+ src/llama-model.cpp                     |  16 +-
+ tools/looptrans-prof/looptrans-prof.cpp |  64 +++++++-
+ tools/looptrans/gdn_ab_test.py          | 155 ++++++++++++++++++
+ tools/server/server-context.cpp         | 204 +++++++++++++++++++++++-
+ tools/server/server-slot-sched.cpp      | 136 ++++++++++++++++
+ tools/server/server-slot-sched.h        |  43 +++++
+ 15 files changed, 845 insertions(+), 22 deletions(-)
+ create mode 100755 tools/looptrans/gdn_ab_test.py
+
+diff --git a/LOOPTRANS.md b/LOOPTRANS.md
+index 09d6d2d..c39ebe2 100644
+--- a/LOOPTRANS.md
++++ b/LOOPTRANS.md
+@@ -210,7 +210,7 @@ g++ -O2 -std=c++17 -Iinclude -Iggml/include tools/looptrans-parity.cpp \
+ 4. **硬约束：最后物理层不能在循环块内**（否则末层裁剪与循环块 loop_gate 形状冲突）；加载时校验报错，V2 布局满足（loop 块止于物理层 14，末层 23 是普通全注意力）。
+ 5. **CUDA/Jetson 未实机验证**：图中新算子均为 llama.cpp 已有算子（`mul_mat`、`silu`、`sigmoid`、`step`、`sum_rows`、`sqrt`、`div`、`concat`、`clamp`、`sqr`、`scale_bias`、`reshape/view` 等），未使用 ARANGE；待板卡空闲后编译 sm_87 并复跑 `check_parity.py`。预期内存：Q4_K_M ~1.28 GB 权重 + RS ~42 MiB（45 槽）+ KV ~6 MiB + compute ~0.5 GB。
+ 6. **性能调优未做**：动态模式按参考语义对 shadow 行也算了投影/FFN（与参考实现一致），shadow pass 状态仍推进；后续可做行级跳过/融合、按深度分桶；目前先保行为正确。
+-7. **未接 rs_rollback / MTP / 推测解码**：`n_rs_seq` 对 looptrans 仍夹到 0；MTP 不支持；prompt cache 走整段状态快照（已验证可用且输出一致）。
++7. **MTP / 推测解码未接**：MTP 不支持；`n_rs_seq` 未显式设置时仍为 0，prompt cache 走整段状态快照（已验证可用且输出一致）；显式请求 `n_rs_seq > 0`（见 §8）时已启用 GDN 回滚 replay。
+ 8. **真实训练完成的 V2 导出尚未到位**：当前用同契约的假动态载荷（`make_fake_v2.py`）验证；真实 `export_v2.py` 产物可直接用同一转换器（键名/形状一致）。
+ 
+ ---
+@@ -265,5 +265,146 @@ CPU（`-t 8 -ngl 0`，1960 token prompt，`-c 2048 -b 512 -ub 512`，`hard_greed
+ - `llama-server` 验证：`kv_unified=true` 默认下同 prompt 前缀复用（`prompt_n` 从 843 降到 4）、checkpoint 恢复、`-np 2` 并发（不同 prompt 长度）与顺序单请求输出一致，无 abort/错误。
+ - 边界：`n_ctx` 用满时 KV 无空位按预期返回 `decode failed rc=1`（M-RoPE 下 KV shift 不支持，`common` 自动禁用）；`-fa off` 时 `-ctv q8_0` 按预期被拒绝（量化 V 需要 FA），`-ctk q8_0 -ctv f16` 可正常运行。
+ 
++---
++
++## 8. GDN/RS：打通 LoopTrans 的 rs_rollback / rs_replay
++
++### 8.1 改动
++
++- `src/llama-arch.cpp`：`llm_arch_supports_rs_rollback()` 加入 `LLM_ARCH_LOOPTRANS`（此前与 QWEN35 相比漏在名单外，`n_rs_seq` 被 clamp 到 0）。
++- `src/llama-context.cpp`：`cparams.rs_replay` 的 delta-net 架构名单加入 `LLM_ARCH_LOOPTRANS`。回滚走 replay 模式（保留一个 state + 最近 `n_rs_seq+1` 个 token 的 GDN 输入），不要走 snapshot 模式，否则 RS 显存会按 `(1+n_rs_seq)` 倍增（LoopTrans 39 个 GDN 槽，单 seq 基线已 41.74 MiB，`n_rs_seq=8` 若用 snapshot 会是 ~376 MiB）。
++- 实测 replay 显存（`n_rs_seq=8`）：R 窗口加宽 +8.23 MiB、pending 输入 `cache_spk/spv/spgb` +5.53 MiB，合计 RS **55.5 MiB/seq**（开启 replay 前为 41.74 MiB）。
++- `tools/looptrans-prof` 新增 `--n-rs-seq N`；`--kv-hotspot` / JSON 的 `kv_memory` 增加 `rs_replay`、`rs_pending_bytes`。
++
++### 8.2 验证
++
++- `build-cpu/bin/test-llama-context`（真实 step-602 权重，CPU）：
++  - `--test 'replay|rollback|rollback_bound|shared|clear'`：5/5 PASS（含坏缓存填充 0x00/0x3e/0xff 三遍）。
++  - 量化 KV（`-ctk q8_0 -ctv q8_0 -fa on`）下 `replay`、`rollback_bound`：2/2 PASS。
++- `llama-looptrans-prof --n-rs-seq 8`：CPU 与 Vulkan 均无断言/崩溃，`rs_replay=1`，8 词 greedy 与 `n_rs_seq=0` 基线一致（`2 11144 4261 220 16 21 478 220`）。
++- 说明：测试套件的 rs 用例走非分段的动态前向（无 `lt_dynamic` 标记），分段 fast-skip 下的回滚 replay 仅做了前向一致性验证（profiler + staged decode 输出一致）；后续接推测解码前建议补充 staged+回滚的对照用例。
++
++### 8.3 仍未处理的 GDN/RS 事项
++
++- RS 状态 F32→F16 降精度（S 态 39 MiB/seq 可减半）：已在 §9 实现选项并完成精度 A/B；
++- 9 个 extra pass 槽（~9.6 MiB/seq F32 / ~4.8 MiB F16）在实测深度基本 ≤ canonical 时仍分配并推进 shadow 状态：删减会改变动态 max depth 语义，见 §9.4；
++- shadow 遍次的状态推进（`build_loop_pass_shadow_2d`，0 MUL_MAT 但每步 ~0.2–0.7 ms）暂未做惰性跳过；它是后续 token 在浅层/深层槽位状态一致性的前提，且 fast-skip 与 full-dynamic 已验证逐 logit 完全一致（§9.3）。
++
++---
++
++## 9. GDN/RS 精度 A/B：F16 recurrent state
++
++### 9.1 实现
++
++- `include/llama.h`：`llama_context_params` 新增 `type_r`（conv 状态 R）与 `type_s`（SSM 状态 S），默认 `GGML_TYPE_F32`；`src/llama-memory.h` 的 `llama_memory_params` 同样传递；`src/llama-model.cpp` 所有 hybrid/recurrent 内存创建使用 `params.type_r/type_s`；`src/llama-context.cpp` 只接受 `f32/f16` 并在构建上下文时报错。
++- `src/llama-graph.cpp` `build_rs()`：允许 R/S/F16 缓存；`from_cache` 路径在 `output_states` 处对非 F32 缓存做 `ggml_cast` 扩展到 F32 供 GDN/conv 算子读取，写回仍由 `ggml_cpy` 从 F32 转回缓存类型（pending replay 的 `cache_spk/spv/spgb` 使用 `type_s`，同样经 `get_rows`/`cpy` 转换）。因此所有 delta-net 算子（`ggml_gated_delta_net_ext`、`ggml_ssm_conv`、`set_rows`）保持 F32 计算，无需改 kernel。
++- 暴露入口：`common/arg.cpp` + `common/common.h/cpp` 新增 `--rs-type {f32|f16}`、`--rs-type-r`、`--rs-type-s`（所有公共工具生效，含 `llama-perplexity` / `llama-completion` / `llama-server`）；`llama-looptrans-prof` 同步支持这三个选项，`--kv-hotspot` 的 `kv_config` 与 JSON 增加 `type_r/type_s`。**默认仍为 F32**（保持现有 bit-exact 行为）。
++- `llama_memory_recurrent::state_write/state_read` 原本按 `ggml_row_size(type)` 存原始字节且校验类型/行宽，F16 状态可正常保存/读取，但 F32/F16 状态文件互不兼容（按类型不匹配报错）。
++
++### 9.2 显存与性能
++
++单序列：
++
++| RS 配置 | 显存 | 说明 |
++| --- | ---: | --- |
++| F32 R + S（默认） | 41.74 MiB | R 2.74 + S 39.00 |
++| 仅 R F16 | 40.37 MiB | -1.37 MiB |
++| 仅 S F16 | 22.24 MiB | -19.50 MiB |
++| R + S F16 | 20.87 MiB | **-20.87 MiB（-50%）** |
++| replay `n_rs_seq=8` F32 | 55.50 MiB | R 窗口加宽 +8.23、pending +5.53 |
++| replay `n_rs_seq=8` F16 | 27.74 MiB | rs 24.98 + pending 2.76，**-27.76 MiB（-50%）** |
++
++- CPU `-t 8` 32 词 decode：F32 14.05 tok/s vs F16 14.02 tok/s（无性能损失）；Vulkan `-ngl 99`：13.99 vs 13.92 tok/s；两者 `--check-nan` 均 `count=0`。
++- F16 下同样支持 `-ctk q8_0 -ctv q8_0 -fa on`、`--n-rs-seq 8`，CPU/Vulkan 16/32 词 greedy 输出与 F32 一致（Vulkan 与 CPU 之间在近 tie 处本来就因 GPU BF16 计算有分歧；同一后端内 F32/F16 一致）。
++
++### 9.3 精度 A/B 结果
++
++测试方法：`llama-perplexity`（`../loop-q35/breadth/test.md`，2 chunks × 512 tokens，**`-ub 64`** 强制 GDN state 每 64 token 走一次 cache roundtrip；`-ub 512` 时单 chunk 内部 GDN op 不回写 cache，因此测不出 F16 影响）+ 自研 `llama-looptrans-prof --dump-logits` 动态 greedy（hard_greedy + fast-skip）。
++
++**A. 困惑度/KL（teacher-forced，`-ub 64`，1024 tokens）**
++
++| 变体 | PPL(Q)-PPL(base) | ln(PPL(Q)/PPL(base)) | Mean KL | Max KL | Same top p | Δp RMS |
++| --- | ---: | ---: | ---: | ---: | ---: | ---: |
++| F32 base | — | — | — | — | — | — |
++| R+S F16 | -0.001093 | -0.000083 | 0.000045 | 0.000727 | 99.412% | 0.001% |
++| 仅 S F16 | -0.007262 | -0.000551 | 0.000043 | 0.001333 | 99.804% | 0.005% |
++| 仅 R F16 | +0.000963 | +0.000073 | 0.000045 | 0.001799 | 99.804% | -0.012% |
++| KV q8_0（对照） | +0.001009 | +0.000077 | 0.000074 | 0.000793 | 99.412% | -0.001% |
++| R+S F16 + KV q8_0 | +0.000159 | +0.000012 | 0.000079 | 0.001158 | 99.804% | -0.014% |
++
++结论：F16 RS 的 KL 约 `4.5e-5`（略低于已有 q8_0 KV 的 `7.4e-5`），PPL 变化在 ±0.01 内且方向随机（S 降、R 升），同 top-1 概率 99.4–99.8%。**精度影响与已接受的 q8_0 KV 量化同量级。**
++
++**B. 动态 greedy 逐 token logits（hard_greedy，prompt 4 个 + 752-token 分块 prefill 长上下文）**
++
++- 32 词 × 4 prompt（math/english/code/chinese）+ 16 词长上下文：R+S F16 在 4/5 个 prompt 上 32/32 token 完全一致；在 752-token 长上下文（分块 2×512，prefill 也发生 state roundtrip）上 16/16 token 一致。
++- 取 **共同 token 前缀**（截至第一个 argmax 不同行，避免近 tie 翻转导致后续行不可比）统计：decode 行 logits `rmse≈0.011–0.012`、`maxabs≤0.094`、逐行 KL `mean≈1.1–3.8e-5`、`max≤3.3e-4`；长上下文 prefill 行 KL 约 `6.1e-5`（同设置 kv_q8 为 `3.8e-5`）。
++- 出现分歧处都是近 tie：math 上 base top1/top2 logit 差 `0.0202`，long 上 `0.0009`；同条件下 `kv_q8` 也在 math 同一位置翻转。逐一分析 128 词 math greedy：F32/F16 **128/128 token 一致**，top-1 一致率 100%，decode KL mean `1.35e-5`、max `3.0e-4`，`--check-nan count=0`。
++- `--n-rs-seq 8` 的 replay 路径：`test-llama-context --rs-type f16` 下 `replay|rollback|rollback_bound|shared|clear` **5/5 PASS**；`replay|rollback_bound` + q8_0 KV **2/2 PASS**。
++- `--mode hard_greedy --no-fast-skip` 对照：与 fast-skip 在 16 词 prompt 上 16 行 logits 逐元素 **maxabs=0.0** 完全一致，确认 staged 压缩/shadow GDN 路径没有精度问题。
++
++### 9.4 结论与遗留
++
++- 推荐：显存/多序列场景可开 `--rs-type f16`（RS 显存减半，精度影响≈q8_0 KV）；默认仍为 F32，若后续决定把 LoopTrans 默认切 F16，可只改 `llama_context` 对 `LLM_ARCH_LOOPTRANS` 的默认选择或 `llama_context_default_params`（注意会影响其他 delta-net 架构，需各自回归）。
++- extra pass 槽（9 个）：采样 trace 中 3 个 block 的 extra pass 均为 100% shadow（实际选择深度 1–2，未超 canonical），但这是模型在该 prompt 上的 halting 行为，不代表所有任务不会用 max depth `(3,4,3)`；删槽等于把动态 max depth 截成 canonical，会改变语义，且仅省 ~9.6 MiB F32（F16 后 ~4.8 MiB/seq），暂不处理。
++- shadow pass 的状态推进是下一 token 在更深槽位状态正确的前提，不能跳过；当前 0 MUL_MAT（每步 ~0.2–0.7 ms），fast-skip 与 full-dynamic 已做到 bit-exact 一致。
++- 复现命令见 `tools/looptrans/gdn_ab_test.py` 与 §9.3 的 perplexity/KL 命令；A/B 原始 JSON 在 `/tmp/gdn_ab/gdn_ab_results.json`。
++
++---
++
++## 10. Server KV 对齐行业（P0：ReplaySSM + hashed block prefix cache / hybrid state checkpoint manager）
++
++### 10.1 改动
++
++- **ReplaySSM 式有界回滚接入公共参数/server**：
++  - `common/common.h`：新增 `rs_rollback`（默认 -1 = auto）；`common_gguf_info` 增加 `arch`。
++  - `common/arg.cpp`：新增 `--rs-rollback N`（0 = 关闭，-1 = auto；LoopTrans 在 server 且配置了 speculative 类型时 auto 为 8）。
++  - `common/common.cpp`：`common_context_params_to_llama()` 把 `rs_rollback > 0` 与 `speculative.need_n_rs_seq()` 取最大值写入 `cparams.n_rs_seq`。
++  - `tools/server/server-context.cpp`：LoopTrans server 检测到 speculative（如 `--spec-type ngram-mod`）时自动打开 `rs_rollback=8`（ReplaySSM 有界回滚，`COMMON_CONTEXT_SEQ_RM_TYPE_RS`）；当 draft 长度上限超过回滚窗口时把 `n_draft_max` clamp 到 `llama_n_rs_seq(ctx_tgt)`，避免退回整段 checkpoint。
++- **混合/循环模型前缀检查点粒度（对齐 vLLM `--prefix-match-unit` / SGLang `--hybrid-cache-checkpoints-level 3`）**：
++  - `common/common.h` + `common/arg.cpp`：新增 `--prefix-match-unit N`（默认 0 = 关闭，保持原行为）。
++  - `tools/server/server-context.cpp`：启用后，prompt 处理会在 token 数到达 N 的倍数处切 batch，并在下一批前创建 context checkpoint；生成阶段每累计 N 个 token 也追加 checkpoint；checkpoint 间距/裁剪使用该 unit（替代 `--checkpoint-min-step` 在 hybrid 场景下的作用）。
++  - 之后的新请求共享前缀时，`server_prompt::get_reuse()` 可从最近一个 ≤ 公共前缀长度的 checkpoint 恢复，只重算余下部分；不再只能回退到 user-message/末尾偏移检查点或从头重算。
++- **P0：全局 hashed block prefix cache（对齐 vLLM APC / SGLang hybrid prefix cache）**：
++  - `tools/server/server-slot-sched.h/.cpp` 新增 `server_prefix_cache` / `server_prefix_block`：按完整 token block 链式 FNV-1a hash 索引（只缓存完整 block 边界），每个 block 记录完整前缀 token 序列用于精确校验，保存完整序列状态快照（attention KV + recurrent state），支持跨 slot / 跨请求共享和 LRU/LFU/state_cost 驱逐。
++  - 新参数：`--prefix-match-unit N`（默认 `-1` = auto，LoopTrans server 自动为 **128**，`0` 关闭）、`--prefix-cache-mib N`（默认 256 MiB，0 关闭，-1 无限制）、`--prefix-cache-policy lru|lfu|state_cost`（默认 lru；state_cost 按“上次使用 + 前缀重建 prefill 代价”估算驱逐优先级）。
++  - 发布：prompt 处理/生成阶段在 N token 边界（`create_checkpoint` 处）把当前完整状态序列化写入 prefix cache；只有 `cache_prompt && completion && stateless=0 && 无 lora/mtmd` 时生效。
++  - 恢复：请求开始时按 block 链哈希查最长完整 block 前缀；若命中的 block 比当前 slot live/checkpoint 可复用长度更长，直接 `llama_state_seq_set_data_ext()` 恢复完整状态并把 `n_past` 设为命中长度，然后只重算剩余 token；空 slot 与已占用 slot 都可恢复。
++  - 每个 block 状态约 43–50 MiB（LoopTrans：RS 41.74 MiB + 对应长度 KV），由 `--prefix-cache-mib` 预算限制并按策略驱逐；默认 256 MiB 上限（约 5 个 block 快照）适配当前有限硬件。
++- **P1/P2 精选：精确 shared-prefix divergence checkpoint + 去重 slot checkpoint**：
++  - prefix cache lookup 支持任意长度前缀（按 token 逐位更新链式 hash）；当新请求与当前 slot prompt 的公共前缀长于恢复的 checkpoint 且在中间分叉时，记录 `prompt_divergence_pos = n_lcp`，prompt batch 在分叉点切齐，重算到分叉点后发布完整状态快照（类似 vLLM `--enable-mamba-shared-prefix-checkpoint` / SGLang level2 divergence checkpoint）。
++  - 当全局 prefix cache 已在 block/分叉边界发布完整状态快照时，`create_checkpoint()` 直接返回，不再额外创建一份 PARTIAL_ONLY slot checkpoint（LoopTrans 每份约 41.74 MiB），避免同一状态双份序列化/双份内存；只在 user 边界/near-end 等非边界位置保留 slot checkpoint。
++- 说明：
++  - `--prefix-match-unit` 同时控制 slot context checkpoint 粒度（PARTIAL_ONLY 快照约 41.74 MiB，受 `--ctx-checkpoints` 默认 32 限制）与全局 prefix cache block 大小。
++  - 目前 block 快照仍是整段状态复制（不是 vLLM 的增量 page pool）；GPU 上可后续替换为 paged block/COW 以及 pinned host 分层缓存。
++
++### 10.2 验证（真实 step-602 权重，CPU）
++
++- **ngram-mod 自推测 + ReplaySSM**（server `-np 1 -c 1024`，`--spec-type ngram-mod --spec-ngram-mod-n-match 4 --spec-ngram-mod-n-min 4 --spec-ngram-mod-n-max 8`）：
++  - 重复 pattern prompt（draft 全接受）：`--rs-rollback 0`（完整 checkpoint）vs 自动 `rs_rollback=8`（RS replay），greedy 输出与无 speculative 基线**逐字一致**；draft 长度被 clamp 到 8，日志 `draft acceptance = 1.00000 (27 accepted / 27 generated), mean len = 7.75`；单请求 decode 从 ~2.7 s 降到 ~0.35–0.48 s。
++  - 会触发部分拒绝的 prompt（A B C D X A B C D ...）：`draft acceptance = 0.44–0.55`，`spec_rs` 与 `base`、`spec_no_rs` greedy 输出完全一致，无回滚崩溃；日志显示命中 `COMMON_CONTEXT_SEQ_RM_TYPE_RS` 路径。
++- **prefix-match-unit 检查点**：
++  - 541-token prompt + 后续共享前 250 token 的 prompt（`-np 1`）：
++    - `--prefix-match-unit 0`：`restored context checkpoint ... n_tokens = 25, n_past = 25`（只回到 user-start 检查点）。
++    - `--prefix-match-unit 128`：创建 128/256/... 边界检查点，第二次请求 `restored context checkpoint ... n_tokens = 128, n_past = 128`；输出与 unit=0 基线一致。
++- **全局 hashed block prefix cache**：
++  - `-np 2`：slot 0 跑 541-token prompt（发布 128/256/384/512 四个 block 快照，状态 43.25→47.76 MiB），slot 1 空 context 接收共享前 250 token 的新 prompt：`lookup: prefix cache: hit 128 tokens` → `global prefix cache restored 128 tokens (43.247 MiB)`；输出与 `--prefix-match-unit 0` 基线逐字一致。
++  - 占用 slot 覆盖场景（旧 prompt 与新 prompt 共享 block）：命中并恢复 128 token，旧 checkpoint 被清理，无错误。
++  - 驱逐：`--prefix-cache-mib 60 --prefix-cache-policy state_cost` 下发布 128/256/384/512 时按策略逐出旧 block，日志 `policy=2`，请求正常完成。
++  - 默认 auto：LoopTrans server 未显式指定时自动 `block_size=128, limit=256 MiB, policy=lru`；`--prefix-match-unit 0` 可关。
++  - 精确分叉点：请求 A（541 token）发布 128/256/384/512 block；请求 B 共享前 300 token 后分叉，从 block 256 恢复后重算到 300，日志 `shared-prefix junction at 300 tokens will be checkpointed` 并发布 300-token 快照；请求 C 再共享前 300 token，直接命中 `prefix cache: hit 300 tokens` 并恢复到 300；B/C 输出与 unit=0 基线一致。
++  - 去重：启用全局 prefix cache 后 block 边界不再产生重复的 41.74 MiB slot checkpoint（日志仅见 29/537 等非边界 checkpoint）。
++- 构建：`build-cpu/bin/llama-server` 重新编译通过；`--rs-rollback` / `--prefix-match-unit` / `--prefix-cache-mib` / `--prefix-cache-policy` 均出现在 server help 中。
++
++### 10.3 仍待实现（行业 P1/P2 剩余）
++
++- 真正 paged/radix 块共享与 COW：当前 prefix cache 是“每个 block 全量状态快照”，恢复是复制到 slot；尚未做 vLLM PagedAttention 的 block 引用计数/COW 与 SGLang radix tree 的 token 页池；
++- GPU 显存内的 recurrent state pool（独立于 host snapshot）与容量比例（SGLang `--mamba-full-memory-ratio` / `--max-mamba-cache-size`）；
++- GPU↔host pinned / disk 分层 KV/状态 offload（vLLM KV offload / SGLang HiCache / TRT-LLM host cache）与异步拷贝，以及 prefix cache 的磁盘持久化；
++- slot checkpoint 字节预算（当前受 `--ctx-checkpoints` 数量限制，LoopTrans 每份 41.74 MiB）；
++- parent/child 分支的 recurrent COW 语义验证与修复；
++- state_cost 参数化（按实际 prefill 速度拟合并支持优先级/LRU 混合策略）。
++
++
++
+ 
+ 
+diff --git a/common/arg.cpp b/common/arg.cpp
+index f77bdb8..8b964d6 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2483,6 +2483,74 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.cache_type_v = kv_cache_type_from_str(value);
+         }
+     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
++    add_opt(common_arg(
++        {"--rs-type"}, "TYPE",
++        "recurrent conv (R) and SSM (S) state cache data type (f32/f16)",
++        [](common_params & params, const std::string & value) {
++            const ggml_type t = kv_cache_type_from_str(value);
++            params.recurrent_type_r = t;
++            params.recurrent_type_s = t;
++        }
++    ).set_env("LLAMA_ARG_RS_TYPE"));
++    add_opt(common_arg(
++        {"--rs-type-r"}, "TYPE",
++        "recurrent conv state (R) cache data type (f32/f16)",
++        [](common_params & params, const std::string & value) {
++            params.recurrent_type_r = kv_cache_type_from_str(value);
++        }
++    ).set_env("LLAMA_ARG_RS_TYPE_R"));
++    add_opt(common_arg(
++        {"--rs-type-s"}, "TYPE",
++        "recurrent SSM state (S) cache data type (f32/f16)",
++        [](common_params & params, const std::string & value) {
++            params.recurrent_type_s = kv_cache_type_from_str(value);
++        }
++    ).set_env("LLAMA_ARG_RS_TYPE_S"));
++    add_opt(common_arg(
++        {"--rs-rollback"}, "N",
++        "recurrent-state replay window in pending tokens (like ReplaySSM), used for rollback / speculative decoding\n"
++        "0 = disabled, -1 = auto (8 for LoopTrans)",
++        [](common_params & params, const std::string & value) {
++            const int32_t n = std::stoi(value);
++            if (n < -1) {
++                throw std::invalid_argument("--rs-rollback must be >= -1");
++            }
++            params.rs_rollback = n;
++        }
++    ).set_env("LLAMA_ARG_RS_ROLLBACK"));
++    add_opt(common_arg(
++        {"--prefix-match-unit"}, "N",
++        "hashed block prefix cache and checkpoint boundary size in tokens for hybrid/recurrent models\n"
++        "-1 = auto (128 for LoopTrans server), 0 = disabled; prefixes are cached at multiples of N tokens",
++        [](common_params & params, const std::string & value) {
++            const int32_t n = std::stoi(value);
++            if (n < -1) {
++                throw std::invalid_argument("--prefix-match-unit must be >= -1");
++            }
++            params.prefix_match_unit = n;
++        }
++    ).set_env("LLAMA_ARG_PREFIX_MATCH_UNIT"));
++    add_opt(common_arg(
++        {"--prefix-cache-mib"}, "N",
++        "hashed block prefix cache budget in MiB (default: 256, 0 = disabled, -1 = no limit; active when --prefix-match-unit > 0)",
++        [](common_params & params, const std::string & value) {
++            const int32_t n = std::stoi(value);
++            if (n < -1) {
++                throw std::invalid_argument("--prefix-cache-mib must be >= -1");
++            }
++            params.prefix_cache_mib = n;
++        }
++    ).set_env("LLAMA_ARG_PREFIX_CACHE_MIB"));
++    add_opt(common_arg(
++        {"--prefix-cache-policy"}, "POLICY",
++        "block prefix cache eviction policy: lru | lfu | state_cost (default: lru)",
++        [](common_params & params, const std::string & value) {
++            if (value != "lru" && value != "lfu" && value != "state_cost") {
++                throw std::invalid_argument("--prefix-cache-policy must be one of: lru, lfu, state_cost");
++            }
++            params.prefix_cache_policy = value;
++        }
++    ).set_env("LLAMA_ARG_PREFIX_CACHE_POLICY"));
+     add_opt(common_arg(
+         {"--hellaswag"},
+         "compute HellaSwag score over random tasks from datafile supplied with -f",
+diff --git a/common/common.cpp b/common/common.cpp
+index 1dbb235..47ab87e 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1217,6 +1217,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
+     if (arch.empty()) {
+         return info;
+     }
++    info.arch = arch;
+ 
+     const int64_t type_id = gguf_find_key(gguf_ctx.get(), (arch + ".decision.type").c_str());
+     if (type_id < 0) {
+@@ -1785,6 +1786,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.n_ctx             = params.n_ctx;
+     cparams.n_seq_max         = params.n_parallel;
+     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
++    if (params.rs_rollback > 0) {
++        cparams.n_rs_seq = std::max<uint32_t>(cparams.n_rs_seq, (uint32_t) params.rs_rollback);
++    }
+     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
+     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
+     cparams.n_batch           = params.n_batch;
+@@ -1814,6 +1818,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+ 
+     cparams.type_k = params.cache_type_k;
+     cparams.type_v = params.cache_type_v;
++    cparams.type_r = params.recurrent_type_r;
++    cparams.type_s = params.recurrent_type_s;
+ 
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+diff --git a/common/common.h b/common/common.h
+index 014a3fc..857261f 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -627,6 +627,12 @@ struct common_params {
+ 
+     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
++    ggml_type recurrent_type_r = GGML_TYPE_F32; // recurrent conv state cache data type (R)
++    ggml_type recurrent_type_s = GGML_TYPE_F32; // recurrent SSM state cache data type (S)
++    int32_t   rs_rollback      = -1;            // recurrent-state replay window in pending tokens (-1 = auto, 0 = disabled)
++    int32_t   prefix_match_unit = -1;           // hybrid/recurrent prefix cache block size in tokens (-1 = auto, 0 = disabled)
++    int32_t   prefix_cache_mib  = 256;          // hashed block prefix cache budget in MiB (0 = disabled; used when prefix_match_unit > 0)
++    std::string prefix_cache_policy = "lru";    // prefix cache eviction policy: lru | lfu | state_cost
+ 
+     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+@@ -1030,6 +1036,7 @@ struct common_gguf_info {
+     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
+     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
+     bool                 is_enc_dec    = false;                        // encoder-decoder model, it has a decoder start token
++    std::string          arch;                                         // general.architecture, empty if unknown
+ };
+ 
+ common_gguf_info common_get_gguf_info(const std::string & fname);
+diff --git a/include/llama.h b/include/llama.h
+index 3fb2bb3..5aec228 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -406,6 +406,8 @@ extern "C" {
+ 
+         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
+         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
++        enum ggml_type type_r; // data type for recurrent conv state cache [EXPERIMENTAL]
++        enum ggml_type type_s; // data type for recurrent SSM state cache [EXPERIMENTAL]
+ 
+         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 29ca754..479fd78 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -1586,6 +1586,7 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
+         case LLM_ARCH_RAON1_MINI:
+         case LLM_ARCH_QWEN35:
+         case LLM_ARCH_QWEN35MOE:
++        case LLM_ARCH_LOOPTRANS:
+         case LLM_ARCH_CLOVER_MOE:
+         case LLM_ARCH_QWEN4EXP:
+         case LLM_ARCH_DEEPSEEK4:
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 84715e9..f9a69e9 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -199,7 +199,7 @@ llama_context::llama_context(
+     // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
+     cparams.rs_replay = cparams.n_rs_seq > 0 && (
+             model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
+-            model.arch == LLM_ARCH_CLOVER_MOE ||
++            model.arch == LLM_ARCH_CLOVER_MOE || model.arch == LLM_ARCH_LOOPTRANS ||
+             // KDA
+             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
+             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
+@@ -567,6 +567,8 @@ llama_context::llama_context(
+         llama_memory_params params_mem = {
+             /*.type_k    =*/ params.type_k,
+             /*.type_v    =*/ params.type_v,
++            /*.type_r    =*/ params.type_r,
++            /*.type_s    =*/ params.type_s,
+             /*.swa_full  =*/ params.swa_full,
+             /*.ctx_type  =*/ cparams.ctx_type,
+             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
+@@ -5241,6 +5243,8 @@ llama_context_params llama_context_default_params() {
+         /*.cb_eval_user_data           =*/ nullptr,
+         /*.type_k                      =*/ GGML_TYPE_F16,
+         /*.type_v                      =*/ GGML_TYPE_F16,
++        /*.type_r                      =*/ GGML_TYPE_F32,
++        /*.type_s                      =*/ GGML_TYPE_F32,
+         /*.moe_cache_size              =*/ 0,
+         /*.moe_cache_cpu_share         =*/ 0.0f,
+         /*.abort_callback              =*/ nullptr,
+@@ -5301,6 +5305,13 @@ llama_context * llama_init_from_model(
+         return nullptr;
+     }
+ 
++    if ((params.type_r != GGML_TYPE_F32 && params.type_r != GGML_TYPE_F16) ||
++        (params.type_s != GGML_TYPE_F32 && params.type_s != GGML_TYPE_F16)) {
++        LLAMA_LOG_ERROR("%s: recurrent state type must be f32 or f16 (R=%s, S=%s)\n", __func__,
++                ggml_type_name(params.type_r), ggml_type_name(params.type_s));
++        return nullptr;
++    }
++
+     const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3;
+     // Direct cache consumers do not use the shared attention scaling helpers.
+     if (fp8_cache && (model->hparams.is_mla() ||
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index c125a15..33c9046 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4258,6 +4258,10 @@ ggml_tensor * llm_graph_context::build_rs(
+                 ggml_view_2d(ctx0, states,     state_size, n_move, states->nb[1],     rs_head*states->nb[1])));
+         // view of the cache: all readers must run after the move and before the new states are stored over it
+         output_states = ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], rs_head*states->nb[1]);
++        if (output_states->type != GGML_TYPE_F32) {
++            // the recurrent ops read F32 states; narrow caches (F16) are widened here and narrowed on store
++            output_states = ggml_cast(ctx0, output_states, GGML_TYPE_F32);
++        }
+     }
+     ggml_build_forward_expand(gf, output_states);
+ 
+@@ -4345,7 +4349,8 @@ ggml_tensor * llm_graph_context::build_rs(
+ 
+     // the snapshot mode is fixed per context, so the graph shape is stable
+     const bool from_cache = !gathered && !kv_state->get_rs_snapshots();
+-    GGML_ASSERT(get_state_rows || !from_cache || s->type == GGML_TYPE_F32); // the states are read from the cache, the gather is F32
++    // the cache may be stored at a narrower type (e.g. F16), the readers below convert to F32
++    GGML_ASSERT(get_state_rows || !from_cache || s->type == GGML_TYPE_F32 || s->type == GGML_TYPE_F16);
+ 
+     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
+     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+index 37d01ed..beaefb3 100644
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -19,6 +19,8 @@ struct llama_memory_params {
+     // kv cache
+     ggml_type type_k;
+     ggml_type type_v;
++    ggml_type type_r;
++    ggml_type type_s;
+ 
+     // use full-size SWA cache
+     bool swa_full;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 3bb1ac4..cc4105f 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3239,8 +3239,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                     /* attn_kv_size      */ cparams.n_ctx_seq,
+                     /* attn_n_swa        */ hparams.n_swa,
+                     /* attn_swa_type     */ hparams.swa_type,
+-                    /* recurrent_type_r  */ GGML_TYPE_F32,
+-                    /* recurrent_type_s  */ GGML_TYPE_F32,
++                    /* recurrent_type_r  */ params.type_r,
++                    /* recurrent_type_s  */ params.type_s,
+                     /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                     /* n_seq_max         */ cparams.n_seq_max,
+                     /* n_rs_seq          */ cparams.n_rs_seq,
+@@ -3530,8 +3530,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             /* attn_swa_full     */ params.swa_full,
+                             /* attn_kv_size      */ cparams.n_ctx_seq,
+                             /* attn_n_ubatch     */ cparams.n_ubatch,
+-                            /* recurrent_type_r  */ GGML_TYPE_F32,
+-                            /* recurrent_type_s  */ GGML_TYPE_F32,
++                            /* recurrent_type_r  */ params.type_r,
++                            /* recurrent_type_s  */ params.type_s,
+                             /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                             /* n_seq_max         */ cparams.n_seq_max,
+                             /* n_rs_seq          */ cparams.n_rs_seq,
+@@ -3550,8 +3550,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             /* attn_kv_size      */ cparams.n_ctx_seq,
+                             /* attn_n_swa        */ hparams.n_swa,
+                             /* attn_swa_type     */ hparams.swa_type,
+-                            /* recurrent_type_k  */ GGML_TYPE_F32,
+-                            /* recurrent_type_v  */ GGML_TYPE_F32,
++                            /* recurrent_type_k  */ params.type_r,
++                            /* recurrent_type_v  */ params.type_s,
+                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                             /* n_seq_max         */ cparams.n_seq_max,
+                             /* n_rs_seq          */ cparams.n_rs_seq,
+@@ -3571,8 +3571,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             /* attn_kv_size      */ cparams.n_ctx_seq,
+                             /* attn_n_swa        */ hparams.n_swa,
+                             /* attn_swa_type     */ hparams.swa_type,
+-                            /* recurrent_type_k  */ GGML_TYPE_F32,
+-                            /* recurrent_type_v  */ GGML_TYPE_F32,
++                            /* recurrent_type_k  */ params.type_r,
++                            /* recurrent_type_v  */ params.type_s,
+                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                             /* n_seq_max         */ cparams.n_seq_max,
+                             /* n_rs_seq          */ cparams.n_rs_seq,
+diff --git a/tools/looptrans-prof/looptrans-prof.cpp b/tools/looptrans-prof/looptrans-prof.cpp
+index 63aefd2..f5b0445 100644
+--- a/tools/looptrans-prof/looptrans-prof.cpp
++++ b/tools/looptrans-prof/looptrans-prof.cpp
+@@ -735,11 +735,13 @@ static void print_kv_memory_report(
+         const prof_state & prof,
+         ggml_type type_k,
+         ggml_type type_v,
++        ggml_type type_r,
++        ggml_type type_s,
+         const char * fa_str,
+         int n_seqs) {
+     std::printf("\n=== KV Cache Hotspot: Memory & Layout ===\n");
+-    std::printf("kv_config: type_k=%s type_v=%s flash_attn=%s n_ctx=%u n_ctx_seq=%u n_batch=%u n_ubatch=%u seqs=%d kv_unified=%d n_rs_seq=%u\n",
+-            ggml_type_name(type_k), ggml_type_name(type_v), fa_str,
++    std::printf("kv_config: type_k=%s type_v=%s type_r=%s type_s=%s flash_attn=%s n_ctx=%u n_ctx_seq=%u n_batch=%u n_ubatch=%u seqs=%d kv_unified=%d n_rs_seq=%u\n",
++            ggml_type_name(type_k), ggml_type_name(type_v), ggml_type_name(type_r), ggml_type_name(type_s), fa_str,
+             llama_n_ctx(ctx), llama_n_ctx_seq(ctx), llama_n_batch(ctx), llama_n_ubatch(ctx),
+             n_seqs, prof.kv_unified ? 1 : 0, llama_n_rs_seq(ctx));
+ 
+@@ -748,8 +750,10 @@ static void print_kv_memory_report(
+     std::map<int32_t, std::string> kv_k_dims, kv_v_dims;
+     size_t kv_total = 0;
+     size_t rs_total = 0;
++    size_t rs_pending_total = 0;
+     size_t other_total = 0;
+     int    n_rs_tensors = 0;
++    int    n_rs_pending = 0;
+     int    n_other_tensors = 0;
+ 
+     const auto mem_tensors = llama_memory_get_tensors(llama_get_memory(ctx));
+@@ -768,6 +772,12 @@ static void print_kv_memory_report(
+             n_other_tensors++;
+             continue;
+         }
++        if (name.find("cache_spk_l") != std::string::npos || name.find("cache_spv_l") != std::string::npos ||
++            name.find("cache_spgb_l") != std::string::npos) {
++            rs_pending_total += nb;
++            n_rs_pending++;
++            continue;
++        }
+         const bool is_kv = (name.find("_k_l") != std::string::npos || name.find("_v_l") != std::string::npos);
+         const bool is_rs = (name.find("_r_l") != std::string::npos || name.find("_s_l") != std::string::npos);
+         if (!is_kv && !is_rs) {
+@@ -799,10 +809,11 @@ static void print_kv_memory_report(
+         }
+     }
+ 
+-    std::printf("kv_memory: kv_layers=%zu kv_bytes=%.2f MiB | rs_tensors=%d rs_bytes=%.2f MiB | other=%d %.2f MiB\n",
++    std::printf("kv_memory: kv_layers=%zu kv_bytes=%.2f MiB | rs_tensors=%d rs_bytes=%.2f MiB | rs_replay=%d pending=%.2f MiB | other=%d %.2f MiB\n",
+             kv_k_bytes.size(),
+             (double) kv_total / (1024.0 * 1024.0),
+             n_rs_tensors, (double) rs_total / (1024.0 * 1024.0),
++            n_rs_pending > 0 ? 1 : 0, (double) rs_pending_total / (1024.0 * 1024.0),
+             n_other_tensors, (double) other_total / (1024.0 * 1024.0));
+ 
+     // memory breakdown per backend buffer type
+@@ -857,6 +868,7 @@ static void write_kv_memory_json(json & dst, llama_context * ctx) {
+     std::map<int32_t, size_t> kv_k_bytes, kv_v_bytes;
+     size_t kv_total = 0;
+     size_t rs_total = 0;
++    size_t rs_pending_total = 0;
+     size_t other_total = 0;
+     for (ggml_tensor * t : llama_memory_get_tensors(llama_get_memory(ctx))) {
+         if (!t) {
+@@ -872,6 +884,11 @@ static void write_kv_memory_json(json & dst, llama_context * ctx) {
+             other_total += nb;
+             continue;
+         }
++        if (name.find("cache_spk_l") != std::string::npos || name.find("cache_spv_l") != std::string::npos ||
++            name.find("cache_spgb_l") != std::string::npos) {
++            rs_pending_total += nb;
++            continue;
++        }
+         const bool is_kv = (name.find("_k_l") != std::string::npos || name.find("_v_l") != std::string::npos);
+         const bool is_rs = (name.find("_r_l") != std::string::npos || name.find("_s_l") != std::string::npos);
+         if (is_rs) {
+@@ -906,6 +923,8 @@ static void write_kv_memory_json(json & dst, llama_context * ctx) {
+     dst = {
+         {"kv_bytes", kv_total},
+         {"rs_bytes", rs_total},
++        {"rs_pending_bytes", rs_pending_total},
++        {"rs_replay", rs_pending_total > 0},
+         {"other_bytes", other_total},
+         {"layers", layers},
+     };
+@@ -971,9 +990,13 @@ static void print_usage(const char * argv0) {
+         "  --seqs S                   concurrent sequences in batch (default 1, max 16)\n"
+         "  -c N / -b N / -ub N        n_ctx (1024), n_batch (512), n_ubatch (512)\n"
+         "  -ctk TYPE / -ctv TYPE      KV cache types (f16 default; e.g. q8_0, q4_0)\n"
++        "  --rs-type TYPE             recurrent R and S state cache type (f32 default; f16 for A/B)\n"
++        "  --rs-type-r TYPE           recurrent conv state R type only (f32/f16)\n"
++        "  --rs-type-s TYPE           recurrent SSM state S type only (f32/f16)\n"
+         "  -fa on|off|auto            flash attention mode (default auto)\n"
+         "  --kv-unified               unify the KV buffer across sequences\n"
+         "  --kv-hotspot               enable KV hotspot profiling (memory + per-layer timing)\n"
++        "  --n-rs-seq N               recurrent-state rollback snapshots per sequence (default 0)\n"
+         "  -t N / -ngl N              threads (8), GPU layers (0)\n"
+         "  --mode MODE                canonical|soft|soft_st|hard_greedy|committed (default hard_greedy)\n"
+         "  --no-fast-skip             disable staged skipping / active-row compaction (A/B baseline)\n"
+@@ -1022,9 +1045,13 @@ int main(int argc, char ** argv) {
+     int prompt_reps = 1;
+     std::string kv_type_k_s = "f16";
+     std::string kv_type_v_s = "f16";
++    std::string rs_type_s   = "f32";
++    std::string rs_type_r_s;
++    std::string rs_type_s_s;
+     std::string fa_s = "auto";
+     bool kv_hotspot = false;
+     bool kv_unified = false;
++    int  n_rs_seq = 0;
+     std::string logits_path;
+ 
+     for (int i = 1; i < argc; ++i) {
+@@ -1041,8 +1068,12 @@ int main(int argc, char ** argv) {
+         else if (!std::strcmp(argv[i], "-t") && i + 1 < argc) n_threads = std::atoi(argv[++i]);
+         else if (!std::strcmp(argv[i], "-ctk") && i + 1 < argc) kv_type_k_s = argv[++i];
+         else if (!std::strcmp(argv[i], "-ctv") && i + 1 < argc) kv_type_v_s = argv[++i];
++        else if (!std::strcmp(argv[i], "--rs-type") && i + 1 < argc) rs_type_s = argv[++i];
++        else if (!std::strcmp(argv[i], "--rs-type-r") && i + 1 < argc) rs_type_r_s = argv[++i];
++        else if (!std::strcmp(argv[i], "--rs-type-s") && i + 1 < argc) rs_type_s_s = argv[++i];
+         else if (!std::strcmp(argv[i], "-fa") && i + 1 < argc) fa_s = argv[++i];
+         else if (!std::strcmp(argv[i], "--kv-unified")) kv_unified = true;
++        else if (!std::strcmp(argv[i], "--n-rs-seq") && i + 1 < argc) n_rs_seq = std::max(0, std::atoi(argv[++i]));
+         else if (!std::strcmp(argv[i], "--kv-hotspot")) kv_hotspot = true;
+         else if ((!std::strcmp(argv[i], "-ngl") || !std::strcmp(argv[i], "--ngl")) && i + 1 < argc) ngl = std::atoi(argv[++i]);
+         else if (!std::strcmp(argv[i], "--mode") && i + 1 < argc) mode_s = argv[++i];
+@@ -1114,6 +1145,20 @@ int main(int argc, char ** argv) {
+         std::fprintf(stderr, "invalid -ctv type: %s\n", kv_type_v_s.c_str());
+         return 2;
+     }
++    ggml_type rs_type_r = GGML_TYPE_F32;
++    ggml_type rs_type_s_val = GGML_TYPE_F32;
++    const std::string rs_type_r_final = rs_type_r_s.empty() ? rs_type_s : rs_type_r_s;
++    const std::string rs_type_s_final = rs_type_s_s.empty() ? rs_type_s : rs_type_s_s;
++    if (!parse_kv_type(rs_type_r_final.c_str(), rs_type_r) ||
++        (rs_type_r != GGML_TYPE_F32 && rs_type_r != GGML_TYPE_F16)) {
++        std::fprintf(stderr, "invalid recurrent R type: %s (f32|f16)\n", rs_type_r_final.c_str());
++        return 2;
++    }
++    if (!parse_kv_type(rs_type_s_final.c_str(), rs_type_s_val) ||
++        (rs_type_s_val != GGML_TYPE_F32 && rs_type_s_val != GGML_TYPE_F16)) {
++        std::fprintf(stderr, "invalid recurrent S type: %s (f32|f16)\n", rs_type_s_final.c_str());
++        return 2;
++    }
+     llama_flash_attn_type fa_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+     if (fa_s == "on" || fa_s == "1" || fa_s == "true") {
+         fa_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+@@ -1179,8 +1224,11 @@ int main(int argc, char ** argv) {
+     cparams.n_threads_batch = n_threads;
+     cparams.type_k          = kv_type_k;
+     cparams.type_v          = kv_type_v;
++    cparams.type_r          = rs_type_r;
++    cparams.type_s          = rs_type_s_val;
+     cparams.flash_attn_type = fa_type;
+     cparams.kv_unified      = kv_unified;
++    cparams.n_rs_seq        = (uint32_t) n_rs_seq;
+     if (gran != GRAN_NONE) {
+         cparams.cb_eval           = cb_eval_prof;
+         cparams.cb_eval_user_data = &prof;
+@@ -1340,6 +1388,7 @@ int main(int argc, char ** argv) {
+     }
+ 
+     std::ofstream logits_ofs;
++    size_t logits_rows = 0;
+     auto dump_logits_row = [&](int32_t out_idx) {
+         if (logits_path.empty()) {
+             return;
+@@ -1350,6 +1399,7 @@ int main(int argc, char ** argv) {
+         const float * lg = llama_get_logits_ith(ctx, out_idx);
+         if (lg) {
+             logits_ofs.write(reinterpret_cast<const char *>(lg), (std::streamsize) n_vocab * sizeof(float));
++            logits_rows++;
+         }
+     };
+ 
+@@ -1527,7 +1577,7 @@ int main(int argc, char ** argv) {
+     }
+ 
+     if (kv_hotspot) {
+-        print_kv_memory_report(ctx, model, prof, kv_type_k, kv_type_v, fa_s.c_str(), n_seqs);
++        print_kv_memory_report(ctx, model, prof, kv_type_k, kv_type_v, rs_type_r, rs_type_s_val, fa_s.c_str(), n_seqs);
+     }
+ 
+     // 2. Pass Timing & Shadow Waste
+@@ -1578,6 +1628,10 @@ int main(int argc, char ** argv) {
+     }
+ 
+     // Optional JSON output
++    if (!logits_path.empty()) {
++        std::printf("logits: path=%s rows=%zu n_vocab=%d\n", logits_path.c_str(), logits_rows, n_vocab);
++    }
++
+     if (!json_path.empty()) {
+         json j;
+         j["model"]       = model_path;
+@@ -1593,6 +1647,8 @@ int main(int argc, char ** argv) {
+         j["kv_config"] = {
+             {"type_k", kv_type_k_s},
+             {"type_v", kv_type_v_s},
++            {"type_r", rs_type_r_final},
++            {"type_s", rs_type_s_final},
+             {"flash_attn", fa_s},
+             {"kv_unified", kv_unified},
+             {"n_ctx", llama_n_ctx(ctx)},
+diff --git a/tools/looptrans/gdn_ab_test.py b/tools/looptrans/gdn_ab_test.py
+new file mode 100755
+index 0000000..9f43f80
+--- /dev/null
++++ b/tools/looptrans/gdn_ab_test.py
+@@ -0,0 +1,155 @@
++#!/usr/bin/env python3
++"""GDN/RS precision A/B harness for LoopTransV2 (llama-looptrans-prof).
++
++usage: tools/looptrans/gdn_ab_test.py [model.gguf] [out_dir]
++
++Runs greedy generation on a small prompt set with F32 recurrent state as baseline,
++then compares variants (F16 R/S, F16 R only, F16 S only, q8_0 KV, F16 RS + q8_0 KV).
++Metrics are computed only on the common token prefix, i.e. rows up to and including
++the first argmax disagreement, so a near-tie flip does not cascade into the averages.
++"""
++import json
++import os
++import re
++import subprocess
++import sys
++
++import numpy as np
++
++MODEL = sys.argv[1] if len(sys.argv) > 1 else "/tmp/looptrans-v2-real-bf16.gguf"
++OUT = sys.argv[2] if len(sys.argv) > 2 else "/tmp/gdn_ab"
++ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
++PROF = os.path.join(ROOT, "build-cpu", "bin", "llama-looptrans-prof")
++os.makedirs(OUT, exist_ok=True)
++
++LONG_TEXT = ("The history of science is full of careful observations, bold hypotheses, "
++             "and experiments that gradually turn uncertainty into reliable knowledge. "
++             "A good explanation should connect evidence to conclusions and admit what remains unknown.")
++
++PROMPTS = [
++    ("math",    ["--chat", "-p", "Solve 16 + 18 and explain step by step."], 32),
++    ("english", ["--chat", "-p", "Explain why the sky is blue in three short sentences."], 32),
++    ("code",    ["--chat", "-p", "Write a Python function that returns the nth Fibonacci number."], 32),
++    ("chinese", ["--chat", "-p",
++                 "古代表示“看”的几个汉字构形各有侧重：“看”以手遮目上方；“望”像人立高处睁大眼远眺；"
++                 "“监”像人俯首照着盛水的盆皿。请结合构形特点，简析古人造这三个字时在观察姿态与场景上的差异。 请简要作答。"], 32),
++    ("long",    ["--chat", "--prompt-reps", "20", "-c", "2048", "-b", "512", "-ub", "512", "-p", LONG_TEXT], 16),
++]
++
++CONFIGS = [
++    ("base",         ["--rs-type", "f32"]),
++    ("rs_f16",       ["--rs-type", "f16"]),
++    ("rs_f16_r",     ["--rs-type-r", "f16"]),
++    ("rs_f16_s",     ["--rs-type-s", "f16"]),
++    ("kv_q8",        ["-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on"]),
++    ("rs_f16_kv_q8", ["--rs-type", "f16", "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on"]),
++]
++
++
++def run_case(pname, pargs, ngen, cname, cargs):
++    logits_path = os.path.join(OUT, f"{pname}_{cname}.bin")
++    if os.path.exists(logits_path):
++        os.remove(logits_path)
++    cmd = [PROF, "-m", MODEL, "-t", "8", "--mode", "hard_greedy", "--granularity", "none",
++           "-n", str(ngen)] + pargs + cargs + ["--dump-logits", logits_path]
++    p = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
++    if p.returncode != 0:
++        raise RuntimeError(f"run failed {pname}/{cname}: rc={p.returncode}\n{p.stderr[-1500:]}\n{p.stdout[-1500:]}")
++    tokens = None
++    nrows = nvoc = prefill_tok = None
++    for line in p.stdout.splitlines():
++        m = re.search(r"seq\[0\] gen_ids:\s*(.*)", line)
++        if m:
++            tokens = [int(x) for x in m.group(1).split()]
++        m = re.search(r"logits: path=.* rows=(\d+) n_vocab=(\d+)", line)
++        if m:
++            nrows, nvoc = int(m.group(1)), int(m.group(2))
++        m = re.search(r"prefill: (\d+) tok", line)
++        if m:
++            prefill_tok = int(m.group(1))
++    if tokens is None or nvoc is None or nrows is None:
++        raise RuntimeError(f"parse failed {pname}/{cname}\n{p.stdout[-1500:]}\n{p.stderr[-1000:]}")
++    arr = np.fromfile(logits_path, dtype=np.float32)
++    if arr.size != nrows * nvoc:
++        raise RuntimeError(f"logits size mismatch {pname}/{cname}: {arr.size} != {nrows}*{nvoc}")
++    return {"tokens": tokens, "logits": arr.reshape(nrows, nvoc), "prefill_tok": prefill_tok}
++
++
++def compare(base, var):
++    b, v = base["logits"], var["logits"]
++    R = min(len(b), len(v))
++    first_diff = None
++    for i in range(R):
++        if int(np.argmax(b[i])) != int(np.argmax(v[i])):
++            first_diff = i
++            break
++    n_common = R if first_diff is None else first_diff + 1
++    rows = []
++    top1 = 0
++    for i in range(n_common):
++        x = b[i].astype(np.float64)
++        y = v[i].astype(np.float64)
++        d = x - y
++        mx, my = x.max(), y.max()
++        lx = x - (mx + np.log(np.exp(x - mx).sum()))
++        ly = y - (my + np.log(np.exp(y - my).sum()))
++        kl = float(np.sum(np.exp(lx) * (lx - ly)))
++        rows.append((float(np.sqrt(np.mean(d * d))), float(np.max(np.abs(d))), kl))
++        top1 += int(int(np.argmax(x)) == int(np.argmax(y)))
++    dec = rows[1:] if len(rows) > 1 else rows
++    margin = None
++    if first_diff is not None:
++        top2 = np.argsort(b[first_diff])[-2:]
++        margin = float(b[first_diff][top2[1]] - b[first_diff][top2[0]])
++    tokens_equal = base["tokens"] == var["tokens"]
++    tok_diff = next((i for i, (x, y) in enumerate(zip(base["tokens"], var["tokens"])) if x != y), None)
++    return {
++        "tokens_equal": tokens_equal,
++        "first_tok_diff": tok_diff,
++        "rows": R,
++        "argmax_diff_row": first_diff,
++        "common_rows": n_common,
++        "margin_at_diff": margin,
++        "prefill_tok": var["prefill_tok"],
++        "prefill_rmse": rows[0][0],
++        "prefill_maxabs": rows[0][1],
++        "prefill_kl": rows[0][2],
++        "decode_rmse_mean": float(np.mean([r[0] for r in dec])),
++        "decode_maxabs_max": float(np.max([r[1] for r in dec])),
++        "decode_kl_mean": float(np.mean([r[2] for r in dec])),
++        "decode_kl_max": float(np.max([r[2] for r in dec])),
++        "top1_match_pct": 100.0 * top1 / n_common,
++    }
++
++
++def main():
++    if not os.path.isfile(PROF):
++        raise SystemExit(f"missing profiler: {PROF}")
++    results = {}
++    for pname, pargs, ngen in PROMPTS:
++        base = None
++        results[pname] = {}
++        for cname, cargs in CONFIGS:
++            r = run_case(pname, pargs, ngen, cname, cargs)
++            if cname == "base":
++                base = r
++                results[pname][cname] = {"prefill_tok": r["prefill_tok"], "rows": int(r["logits"].shape[0]),
++                                         "tokens": r["tokens"]}
++                print(f"[{pname}] base: prefill_tok={r['prefill_tok']} rows={r['logits'].shape[0]} tokens={len(r['tokens'])}")
++                continue
++            c = compare(base, r)
++            results[pname][cname] = c
++            m = "nan" if c["margin_at_diff"] is None else f"{c['margin_at_diff']:.4f}"
++            print(f"[{pname}] {cname:13s} tok_eq={str(c['tokens_equal']):5s} first_tok_diff={str(c['first_tok_diff']):4s} "
++                  f"common_rows={c['common_rows']:3d} margin={m:>6s} "
++                  f"pre(rmse={c['prefill_rmse']:.5f} kl={c['prefill_kl']:.2e}) "
++                  f"dec(rmse={c['decode_rmse_mean']:.5f} max={c['decode_maxabs_max']:.4f} "
++                  f"kl_mean={c['decode_kl_mean']:.2e} kl_max={c['decode_kl_max']:.2e}) top1={c['top1_match_pct']:.1f}%")
++    path = os.path.join(OUT, "gdn_ab_results.json")
++    with open(path, "w") as f:
++        json.dump(results, f, indent=2)
++    print(f"wrote {path}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index b67adb3..dd51818 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -332,6 +332,7 @@ struct server_slot {
+     // generation props
+     int32_t n_ctx   = 0;  // context size per slot
+     int32_t n_keep  = 0;
++    int32_t prompt_divergence_pos = -1; // exact shared-prefix junction to checkpoint
+     int32_t i_batch = -1;
+ 
+     // effective generation limit for the current task, -1 means unlimited
+@@ -1169,6 +1170,7 @@ private:
+     int n_empty_consecutive = 0;
+ 
+     std::unique_ptr<server_prompt_cache> prompt_cache;
++    std::unique_ptr<server_prefix_cache> prefix_cache;
+ 
+     server_metrics metrics;
+ 
+@@ -1266,6 +1268,22 @@ private:
+         const bool is_resume = sleeping;
+ 
+         params_base = params;
++        const auto gguf_info = common_get_gguf_info(params_base.model.path);
++        if (params_base.rs_rollback < 0) {
++            const bool has_spec = std::any_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
++                    [](auto t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
++            if (gguf_info.arch == "looptrans" && has_spec) {
++                // ReplaySSM-style bounded recurrent rollback for the hybrid GDN model
++                params_base.rs_rollback = 8;
++                SRV_INF("enabling recurrent-state rollback replay for looptrans: n_rs_seq=%d\n", params_base.rs_rollback);
++            }
++        }
++        if (params_base.prefix_match_unit < 0) {
++            params_base.prefix_match_unit = gguf_info.arch == "looptrans" ? 128 : 0;
++            if (params_base.prefix_match_unit > 0) {
++                SRV_INF("enabling hybrid hashed block prefix cache for looptrans: block_size=%d\n", params_base.prefix_match_unit);
++            }
++        }
+         const auto output_limits = server_output_limits(params_base);
+         params_base.n_outputs_max = output_limits.total;
+         params_base.n_outputs_max_per_seq = output_limits.per_seq;
+@@ -1683,6 +1701,28 @@ private:
+             SRV_TRC("%s", "context checkpoints disabled\n");
+         }
+ 
++        if (params_base.prefix_match_unit > 0 && params_base.prefix_cache_mib != 0) {
++            if (ctx_dft != nullptr) {
++                SRV_WRN("%s", "hashed block prefix cache is disabled when a draft context is present\n");
++            } else {
++                prefix_cache = std::make_unique<server_prefix_cache>();
++                prefix_cache->block_size = params_base.prefix_match_unit;
++                prefix_cache->limit_size = params_base.prefix_cache_mib > 0
++                        ? (size_t) params_base.prefix_cache_mib * 1024ull * 1024ull : 0;
++                if (params_base.prefix_cache_policy == "lfu") {
++                    prefix_cache->policy = server_prefix_cache::EVICT_LFU;
++                } else if (params_base.prefix_cache_policy == "state_cost") {
++                    prefix_cache->policy = server_prefix_cache::EVICT_STATE_COST;
++                } else {
++                    prefix_cache->policy = server_prefix_cache::EVICT_LRU;
++                }
++                SRV_INF("hashed block prefix cache enabled: block_size=%d, limit=%s MiB, policy=%s\n",
++                        params_base.prefix_match_unit,
++                        params_base.prefix_cache_mib > 0 ? std::to_string(params_base.prefix_cache_mib).c_str() : "unlimited",
++                        params_base.prefix_cache_policy.c_str());
++            }
++        }
++
+         model_name = server_get_model_name(params_base);
+ 
+         model_aliases = params_base.model_alias;
+@@ -2742,8 +2782,77 @@ private:
+     }
+ 
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
++    int64_t checkpoint_spacing() const {
++        return params_base.prefix_match_unit > 0 ? params_base.prefix_match_unit
++                                                 : (int64_t) params_base.checkpoint_min_step;
++    }
++
++    bool publish_prefix_block(server_slot & slot, int64_t n_tokens_at) {
++        if (!prefix_cache || !prefix_cache->enabled()) {
++            return false;
++        }
++        const bool is_block = n_tokens_at > 0 && n_tokens_at % prefix_cache->block_size == 0;
++        const bool is_div   = n_tokens_at > 0 && n_tokens_at == slot.prompt_divergence_pos;
++        if (!is_block && !is_div) {
++            return false;
++        }
++        if (n_tokens_at > (int64_t) slot.prompt.n_tokens()) {
++            return false;
++        }
++        if (!slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
++                !slot.task->params.cache_prompt || slot.task->is_stateless()) {
++            return false;
++        }
++        if (slot.task->tokens.has_mtmd || !slot.lora.empty()) {
++            return false;
++        }
++        const auto & all = slot.prompt.tokens.get_tokens();
++        if ((int64_t) all.size() < n_tokens_at) {
++            return false;
++        }
++
++        const size_t sz = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        if (sz == 0) {
++            return false;
++        }
++        common_state_data dt;
++        try {
++            dt.resize(sz);
++        } catch (const std::bad_alloc &) {
++            SLT_WRN(slot, "%s", "prefix cache: failed to allocate state snapshot\n");
++            return false;
++        }
++        const size_t n = llama_state_seq_get_data_ext(ctx_tgt, dt.data(), sz, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        if (n != sz) {
++            SLT_WRN(slot, "prefix cache: failed to serialize state (%zu != %zu)\n", n, sz);
++            return false;
++        }
++
++        llama_tokens prefix(all.begin(), all.begin() + n_tokens_at);
++        common_state_data dd;
++        const bool ok = prefix_cache->insert(prefix, std::move(dt), std::move(dd), ggml_time_us());
++        if (!ok) {
++            return false;
++        }
++        SLT_TRC(slot, "prefix cache: published %" PRId64 " tokens (state %.3f MiB)\n",
++                n_tokens_at, (double) sz / (1024.0 * 1024.0));
++        return true;
++    }
++
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+         const int id_task = slot.task->id;
++        const int64_t spacing = checkpoint_spacing();
++
++        bool published = false;
++        {
++            const int64_t n_tokens_at = slot.prompt.n_tokens() - n_tokens_cur;
++            published = publish_prefix_block(slot, n_tokens_at);
++        }
++        if (published && params_base.n_ctx_checkpoints > 0) {
++            // the global block cache already holds the full state at this boundary;
++            // avoid duplicating a partial-only slot checkpoint (~41.74 MiB for LoopTrans)
++            return;
++        }
+ 
+         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
+         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
+@@ -2758,8 +2867,8 @@ private:
+                 const bool keep =
+                     cur.id_task == id_task ||
+                     it == slot.prompt.checkpoints.begin() ||
+-                    cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
+-                    cur.n_tokens + params_base.checkpoint_min_step <= next;
++                    cur.n_tokens + spacing >= n_tokens_new ||
++                    cur.n_tokens + spacing <= next;
+ 
+                 if (!keep) {
+                     SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+@@ -3902,7 +4011,11 @@ private:
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+-                const int n_draft_max = slot.get_n_draft_max();
++                int n_draft_max = slot.get_n_draft_max();
++                if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
++                    // the replay ring only covers up to n_rs_seq pending tokens
++                    n_draft_max = std::min(n_draft_max, (int) llama_n_rs_seq(ctx_tgt));
++                }
+ 
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -4004,6 +4117,25 @@ private:
+             }
+         });
+ 
++        // update the batch with the sampled/drafted tokens
++        if (params_base.prefix_match_unit > 0) {
++            iterate(generating, [&](server_slot & slot) {
++                if (!slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.prompt.n_tokens() <= 0) {
++                    return;
++                }
++                if (!slot.prompt.checkpoints.empty() &&
++                        slot.prompt.n_tokens() < slot.prompt.checkpoints.back()->n_tokens + checkpoint_spacing()) {
++                    return;
++                }
++                const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
++                const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
++                if (pos_min < 0) {
++                    return;
++                }
++                create_checkpoint(slot, 0, pos_min, pos_max);
++            });
++        }
++
+         // update the batch with the sampled/drafted tokens
+         iterate(generating, [&](server_slot & slot) {
+             slot.handle_last_sampled_token(batch);
+@@ -4056,6 +4188,7 @@ private:
+                     // TODO: maybe move branch to outside of this loop in the future
+                     if (slot.state == SLOT_STATE_STARTED) {
+                         slot.stats.update_prompt_start();
++                        slot.prompt_divergence_pos = -1;
+ 
+                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+ 
+@@ -4077,6 +4210,7 @@ private:
+ 
+                         // keep track how many tokens we can reuse from the previous state
+                         int n_past = 0;
++                        int n_lcp  = 0;
+ 
+                         // empty prompt passed -> release the slot and send empty response
+                         if (input_tokens.empty()) {
+@@ -4146,6 +4280,7 @@ private:
+                             if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
+                                 // reuse any previously computed tokens that are common with the new prompt
+                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
++                                n_lcp  = n_past;
+ 
+                                 // the children start from the shared prefix, do not go past it
+                                 if (slot.task->n_tokens_shared > 0) {
+@@ -4330,6 +4465,42 @@ private:
+                             }
+                         }
+ 
++                        // global hashed block prefix cache (hybrid/recurrent state snapshots)
++                        if (prefix_cache && prefix_cache->enabled() &&
++                                slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
++                                slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec &&
++                                !slot.task->is_parent() && !slot.task->is_child() &&
++                                slot.lora.empty() && !slot.task->tokens.has_mtmd && mctx == nullptr) {
++                            auto block = prefix_cache->lookup(input_tokens.get_tokens(), ggml_time_us());
++                            if (block && block->tokens.size() > (size_t) n_past) {
++                                const size_t n_set = llama_state_seq_set_data_ext(ctx_tgt,
++                                        block->data_tgt.data(), block->data_tgt.size(), slot.id, 0);
++                                if (n_set == block->data_tgt.size()) {
++                                    slot.prompt.clear();
++                                    slot.prompt.tokens = server_tokens(block->tokens, false);
++                                    slot.prompt.lora = slot.lora;
++                                    n_past = (int) block->tokens.size();
++                                    SLT_TRC(slot, "global prefix cache restored %d tokens (%.3f MiB)\n",
++                                            n_past, (double) block->size() / (1024.0 * 1024.0));
++                                } else {
++                                    SLT_WRN(slot, "global prefix cache restore failed (%zu != %zu)\n",
++                                            n_set, block->data_tgt.size());
++                                }
++                            }
++                        }
++
++                        // exact shared-prefix junction: if the new prompt shares a prefix inside a block and diverges
++                        // from the live prompt, recompute up to the junction and publish it as a checkpoint
++                        if (prefix_cache && prefix_cache->enabled() &&
++                                slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
++                                slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec &&
++                                !slot.task->is_parent() && !slot.task->is_child() &&
++                                slot.lora.empty() && !slot.task->tokens.has_mtmd && mctx == nullptr &&
++                                n_lcp > 0 && n_lcp < (int) slot.task->n_tokens() && n_lcp > n_past) {
++                            slot.prompt_divergence_pos = n_lcp;
++                            SLT_TRC(slot, "shared-prefix junction at %d tokens will be checkpointed\n", n_lcp);
++                        }
++
+                         // [TAG_PROMPT_LOGITS]
+                         if (n_past == slot.task->n_tokens() && n_past > 0) {
+                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
+@@ -4517,12 +4688,27 @@ private:
+                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
++                        // stop the batch exactly at an exact shared-prefix junction so the checkpoint lands on it
++                        if (do_checkpoint && slot.prompt_divergence_pos > 0 &&
++                                (int) slot.prompt.n_tokens() == slot.prompt_divergence_pos) {
++                            break;
++                        }
++
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+                             const auto & checkpoints = slot.prompt.checkpoints;
+ 
+-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
++                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + checkpoint_spacing()) {
++                                break;
++                            }
++                        }
++
++                        // hybrid/recurrent prefix-match unit: finish the batch exactly at the boundary
++                        // so that the checkpoint created before the next batch lands on it
++                        if (do_checkpoint && params_base.prefix_match_unit > 0) {
++                            const int64_t unit = params_base.prefix_match_unit;
++                            if (slot.prompt.n_tokens() % unit == 0) {
+                                 break;
+                             }
+                         }
+@@ -4583,8 +4769,8 @@ private:
+                         slot.init_sampler();
+                     } else {
+                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
+-                        // message or we are near the end of the prompt
+-                        if (!is_user_start && !near_prompt_end) {
++                        // message, we are near the end of the prompt, or prefix-match units are enabled
++                        if (!is_user_start && !near_prompt_end && params_base.prefix_match_unit == 0) {
+                             do_checkpoint = false;
+                         }
+                     }
+@@ -4605,7 +4791,11 @@ private:
+                     do_checkpoint = do_checkpoint && (
+                             slot.prompt.checkpoints.empty() ||
+                             is_last_user_message || near_prompt_end ||
+-                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
++                            (slot.prompt_divergence_pos > 0 && n_tokens_start == slot.prompt_divergence_pos) ||
++                            (params_base.prefix_match_unit > 0 ?
++                                n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + checkpoint_spacing() :
++                                n_tokens_start >  slot.prompt.checkpoints.back()->n_tokens + checkpoint_spacing())) &&
++                            !(params_base.prefix_match_unit > 0 && slot.prompt.checkpoints.empty() && n_tokens_start == 0);
+                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
+ 
+                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 526a144..0846c4b 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -455,3 +455,139 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+ 
+     return { ret->id, update_cache };
+ }
++
++//
++// server_prefix_cache
++//
++
++uint64_t server_prefix_cache::hash_prefix(const llama_tokens & tokens, size_t n_tokens) const {
++    // FNV-1a chain hash; the full prefix is hashed so identical prefixes map to identical keys
++    uint64_t h = 1469598103934665603ull;
++    for (size_t i = 0; i < n_tokens; ++i) {
++        h ^= (uint64_t) (uint32_t) tokens[i];
++        h *= 1099511628211ull;
++        // mix position weakly so shifted token sequences get different hashes
++        h ^= (uint64_t) i * 0x9e3779b97f4a7c15ull;
++        h = (h << 7) | (h >> (64 - 7));
++    }
++    return h;
++}
++
++void server_prefix_cache::evict_to_fit(size_t required) {
++    if (limit_size == 0) {
++        return;
++    }
++    while (!blocks.empty() && total_bytes + required > limit_size) {
++        auto it_best = blocks.begin();
++        auto score = [&](const std::shared_ptr<server_prefix_block> & b) -> std::pair<uint64_t, int64_t> {
++            if (policy == EVICT_LFU) {
++                return { b->hits, b->last_used };
++            }
++            if (policy == EVICT_STATE_COST) {
++                // heuristic rebuild priority: last use + prefill cost of the cached prefix
++                const int64_t n = (int64_t) b->tokens.size();
++                const int64_t rebuild_us = n * 1000 + n * n / 500;
++                return { 0, b->last_used + rebuild_us };
++            }
++            return { 0, b->last_used };
++        };
++        auto best_score = score(it_best->second);
++        for (auto it = blocks.begin(); it != blocks.end(); ++it) {
++            const auto sc = score(it->second);
++            if (sc < best_score) {
++                best_score = sc;
++                it_best = it;
++            }
++        }
++
++        const auto & b = it_best->second;
++        SRV_TRC("prefix cache: evicting %zu tokens, %.3f MiB (policy=%d)\n",
++                b->tokens.size(), (double) b->size() / (1024.0 * 1024.0), (int) policy);
++        total_bytes -= b->size();
++        blocks.erase(it_best);
++        n_evicted++;
++    }
++}
++
++std::shared_ptr<server_prefix_block> server_prefix_cache::lookup(const llama_tokens & tokens, int64_t now_us) {
++    if (!enabled()) {
++        return nullptr;
++    }
++    n_lookups++;
++
++    std::shared_ptr<server_prefix_block> best;
++    // arbitrary prefix lengths are supported (full blocks, plus exact shared-prefix divergence checkpoints)
++    uint64_t h = 1469598103934665603ull;
++    for (size_t i = 0; i < tokens.size(); ++i) {
++        h ^= (uint64_t) (uint32_t) tokens[i];
++        h *= 1099511628211ull;
++        h ^= (uint64_t) i * 0x9e3779b97f4a7c15ull;
++        h = (h << 7) | (h >> (64 - 7));
++        auto it = blocks.find(h);
++        if (it == blocks.end()) {
++            continue;
++        }
++        const auto & cand = it->second;
++        const size_t n_tokens = i + 1;
++        if (cand->tokens.size() == n_tokens && std::equal(cand->tokens.begin(), cand->tokens.end(), tokens.begin())) {
++            best = cand;
++        }
++    }
++
++    if (best) {
++        best->last_used = now_us;
++        best->hits++;
++        n_hits++;
++        SRV_TRC("prefix cache: hit %zu tokens (%.3f MiB)\n", best->tokens.size(), (double) best->size() / (1024.0 * 1024.0));
++    } else {
++        SRV_TRC("prefix cache: miss for %zu tokens\n", tokens.size());
++    }
++    return best;
++}
++
++bool server_prefix_cache::insert(const llama_tokens & tokens, common_state_data && data_tgt, common_state_data && data_dft, int64_t now_us) {
++    if (!enabled() || tokens.empty()) {
++        return false;
++    }
++
++    const uint64_t h = hash_prefix(tokens, tokens.size());
++    auto it = blocks.find(h);
++    if (it != blocks.end()) {
++        auto & cur = it->second;
++        if (cur->tokens == tokens) {
++            // refresh existing checkpoint
++            total_bytes -= cur->size();
++            cur->data_tgt = std::move(data_tgt);
++            cur->data_dft = std::move(data_dft);
++            cur->last_used = now_us;
++            total_bytes += cur->size();
++            evict_to_fit(0);
++            return true;
++        }
++        // improbable hash collision: drop the old entry
++        total_bytes -= cur->size();
++        blocks.erase(it);
++    }
++
++    auto node = std::make_shared<server_prefix_block>();
++    node->tokens   = tokens;
++    node->data_tgt = std::move(data_tgt);
++    node->data_dft = std::move(data_dft);
++    node->last_used = now_us;
++    const size_t entry_size = node->size();
++
++    if (limit_size > 0 && node->size() > limit_size) {
++        SRV_TRC("prefix cache: entry %zu tokens (%.3f MiB) exceeds limit %.3f MiB, skipping\n",
++                node->tokens.size(), (double) node->size() / (1024.0 * 1024.0), (double) limit_size / (1024.0 * 1024.0));
++        return false;
++    }
++
++    evict_to_fit(node->size());
++    total_bytes += node->size();
++    blocks.emplace(h, std::move(node));
++
++    SRV_TRC("prefix cache: stored %zu tokens, %.3f MiB (total %.3f MiB, entries=%zu)\n",
++            tokens.size(), (double) entry_size / (1024.0 * 1024.0),
++            (double) total_bytes / (1024.0 * 1024.0), blocks.size());
++    return true;
++}
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index f1be0fe..50ef4b1 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -5,6 +5,7 @@
+ 
+ #include <list>
+ #include <memory>
++#include <unordered_map>
+ #include <vector>
+ 
+ // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
+@@ -110,6 +111,48 @@ struct server_prompt_cache {
+     void update();
+ };
+ 
++// hashed block prefix cache for hybrid/recurrent models: each full block boundary stores
++// a complete sequence state snapshot (attention KV + recurrent state), keyed by the chain
++// hash of the prefix tokens (vLLM APC / SGLang hybrid prefix cache style).
++struct server_prefix_block {
++    llama_tokens tokens;
++    common_state_data data_tgt;
++    common_state_data data_dft;
++    int64_t  last_used = 0;
++    uint64_t hits      = 0;
++
++    size_t size() const {
++        return data_tgt.size() + data_dft.size() + tokens.size() * sizeof(llama_token);
++    }
++};
++
++struct server_prefix_cache {
++    enum evict_policy {
++        EVICT_LRU = 0,
++        EVICT_LFU = 1,
++        EVICT_STATE_COST = 2,
++    };
++
++    int32_t     block_size   = 0;
++    size_t      limit_size   = 0; // bytes, 0 = no limit
++    evict_policy policy      = EVICT_LRU;
++
++    std::unordered_map<uint64_t, std::shared_ptr<server_prefix_block>> blocks;
++    size_t total_bytes = 0;
++    uint64_t n_lookups = 0;
++    uint64_t n_hits    = 0;
++    uint64_t n_evicted = 0;
++
++    bool enabled() const { return block_size > 0; }
++
++    std::shared_ptr<server_prefix_block> lookup(const llama_tokens & tokens, int64_t now_us);
++    bool insert(const llama_tokens & tokens, common_state_data && data_tgt, common_state_data && data_dft, int64_t now_us);
++
++private:
++    void evict_to_fit(size_t required);
++    uint64_t hash_prefix(const llama_tokens & tokens, size_t n_tokens) const;
++};
++
+ // what the scheduler needs to know about a slot
+ struct server_slot_info {
+     int id = -1;
+-- 
+2.34.1
+

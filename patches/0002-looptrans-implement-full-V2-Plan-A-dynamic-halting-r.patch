@@ -1,0 +1,2354 @@
+From 9f2fdf05915d315fc9a63e0ac2d2b703ba2e4cb2 Mon Sep 17 00:00:00 2001
+From: looptrans-draft <draft@local>
+Date: Tue, 15 Dec 2026 00:42:45 +0800
+Subject: [PATCH 2/5] looptrans: implement full V2 Plan-A dynamic halting
+ runtime (soft/soft_st/hard_greedy/committed), per-token batch masks,
+ server/CLI integration and parity harness
+
+---
+ LOOPTRANS.md                    | 202 +++++++++-----
+ common/arg.cpp                  |  28 ++
+ common/common.cpp               |  63 +++++
+ common/common.h                 |  11 +
+ conversion/looptrans.py         | 101 ++++++-
+ gguf-py/gguf/constants.py       |  25 ++
+ gguf-py/gguf/gguf_writer.py     |   3 +
+ src/llama-arch.cpp              |  17 ++
+ src/llama-arch.h                |   9 +
+ src/llama-batch.cpp             |  59 ++++
+ src/llama-batch.h               |  10 +
+ src/llama-context.cpp           |  40 +++
+ src/llama-context.h             |   2 +
+ src/llama-cparams.h             |   6 +
+ src/llama-ext.h                 |  31 +++
+ src/llama-graph.h               |  10 +
+ src/llama-kv-cache-dsv4.cpp     |   2 +
+ src/llama-quant.cpp             |   1 +
+ src/models/looptrans.cpp        | 475 +++++++++++++++++++++++++++++++-
+ src/models/models.h             |  29 +-
+ tools/looptrans-parity.cpp      | 135 ++++++++-
+ tools/looptrans/check_parity.py |  93 +++++++
+ tools/looptrans/make_fake_v2.py |  49 +++-
+ tools/looptrans/ref_forward.py  | 113 +++++++-
+ tools/server/server-context.cpp |  20 ++
+ 25 files changed, 1425 insertions(+), 109 deletions(-)
+ create mode 100755 tools/looptrans/check_parity.py
+
+diff --git a/LOOPTRANS.md b/LOOPTRANS.md
+index 98e871b..839ed7b 100644
+--- a/LOOPTRANS.md
++++ b/LOOPTRANS.md
+@@ -1,69 +1,136 @@
+ # LoopTransV2 on llama.cpp — 草稿（draft）
+ 
+ **基线上游**：`ggml-org/llama.cpp` master `e0c4891475aa1cf0d8e6cf25dab2df468d429bff`（2026-12-14）。
+-**目标模型**：`LoopTransV2-Qwen3.5-2B`（Qwen3.5 hybrid GDN/full-attention 主干，24 个物理层，权重共享循环展开到 36 层；V2 Plan-A 动态版最大 45 层）。
+-**状态**：草稿完成并可编译/运行（CPU + 本机 Intel Arc 核显 Vulkan 均跑通）；**动态逐词 halting 尚未接线**（见 §4）。
++**目标模型**：`LoopTransV2-Qwen3.5-2B`（Qwen3.5 hybrid GDN/full-attention 主干，24 个物理层，权重共享循环展开到 canonical 36 层；V2 Plan-A 动态版最大 45 层）。
++**状态**：本地 CPU 与 Intel Arc 核显 Vulkan 上已实现**完整 V2 Plan-A 运行时行为**（canonical 预填锁死、逐词动态 halting、四种推理模式、shadow-skip、多槽 KV/状态、server 并发与 prompt cache），并与 PyTorch 参考实现逐项对齐。**CUDA/Jetson 侧待用户方接手验证**（见 §6）。
+ 
+ ---
+ 
+-## 1. 这次改了什么
++## 1. 改了什么
+ 
+ ### 1.1 新架构 `looptrans`
+ 
+-和上游已有的 `nanbeige` / `inkling2_loop` 同一套路：物理层保持 Qwen3.5（GDN 线性注意力 + 每 4 层一个全注意力），**加载时按 GGUF 中的 loop 表把物理层展开成逻辑 cache/state 槽位**，权重共享、KV/GDN 状态每槽独立。
++与上游 `nanbeige` / `inkling2_loop` 同套路：物理层保持 Qwen3.5（GDN 线性注意力 + 每 4 层一个全注意力），加载时按 GGUF 中的 loop 表把物理层展开成逻辑 cache/state 槽位；权重共享，KV / GDN 状态每槽独立。
+ 
+ - `src/models/looptrans.cpp`：`llama_model_looptrans`（继承 `llama_model_qwen35`）及其 `graph`。
+ - `src/llama-arch.{h,cpp}`：`LLM_ARCH_LOOPTRANS`、KV 键、张量名、hybrid 分类。
+ - `src/llama-model.{h,cpp}`、`src/llama-model-loader.cpp`、`src/llama-quant.cpp`：注册、张量槽、内存过滤、量化例外。
+-- `gguf-py/gguf/{constants,gguf_writer}.py`：arch / 张量 / KV 定义。
+-- `conversion/looptrans.py`、`conversion/__init__.py`：HF → GGUF 转换器（注册 `LoopedQwen3_5ForCausalLM` 等）。
+-- `tools/looptrans-parity.cpp`：CPU/Vulkan 用的极简 logits / greedy 检查工具（手动编译，见 §3）。
+-- `tools/looptrans/make_fake_v2.py`、`tools/looptrans/ref_forward.py`：假 V2 动态载荷生成 + PyTorch 参考前向。
++- `src/llama-batch.{h,cpp}`、`src/llama-graph.{h,cpp}`、`src/llama-context.{h,cpp}`、`src/llama-cparams.h`、`src/llama-ext.h`：逐 token 动态标记、深度输入、运行参数与图输入。
++- `common/{common,arg}.{h,cpp}`、`tools/server/server-context.cpp`：common_batch 透传、server/CLI 参数与 decode token 自动标记。
++- `gguf-py/gguf/{constants,gguf_writer}.py`、`conversion/looptrans.py`、`conversion/__init__.py`：HF → GGUF 转换器。
++- `tools/looptrans-parity.cpp`、`tools/looptrans/{make_fake_v2.py,ref_forward.py,check_parity.py}`：极简运行工具、假 V2 动态载荷生成、PyTorch 参考前向、自动对照脚本。
+ 
+ ### 1.2 GGUF 元数据与张量
+ 
+-复用 Qwen3.5 的张量集合，额外加入：
+-
+ | 键 | 类型 | 含义 |
+ |---|---|---|
+ | `looptrans.block_count` | uint32 | 物理层数（24） |
+ | `looptrans.looptrans.block_start` | uint32[] | 各循环块起始物理层（`[4,8,12]`） |
+ | `looptrans.looptrans.block_len` | uint32[] | 每块层数（`[3,3,3]`） |
+ | `looptrans.looptrans.block_canon` | uint32[] | 规范遍数（`[2,3,2]`） |
+-| `looptrans.looptrans.block_max` | uint32[] | 最大遍数；V2 Plan-A 为 `[3,4,3]`，基础 t0599M 同 canon |
+-| `looptrans.looptrans.depth` | uint32 | 展开后的逻辑槽位数（36 / 45） |
+-| `looptrans.looptrans.alpha0` | float32 | 旧版 loop manifest 字段；草稿中仅校验/告警 |
+-| `looptrans.looptrans.gates` | float32[] | 旧版 `model.loop_gates`；草稿中必须全为 1.0 |
++| `looptrans.looptrans.block_max` | uint32[] | 最大遍数（V2 Plan-A `[3,4,3]`） |
++| `looptrans.looptrans.depth` | uint32 | 展开逻辑槽数（canonical 36 / max 45） |
++| `looptrans.looptrans.halt_hidden` | uint32 | halting decider 隐层宽度（V2 为 256；有 decider 时必填） |
++| `looptrans.looptrans.alpha0` | float32 | 旧版 manifest 字段；仅校验告警 |
++| `looptrans.looptrans.gates` | float32[] | 旧版 `model.loop_gates`；草稿要求全为 1.0 |
+ | `blk.{l}.loop_iter_embed` | F32 `[n_embd, max_passes]` | V2 `iter_embed.<l>`（可选） |
+ | `blk.{l}.loop_gate` | F32 `[max_passes]` | V2 `block_loop_gates.<l>`（可选） |
++| `blk.{l}.halt_norm_h` / `halt_norm_d` | F32 `[n_embd]` | `halting_deciders.<l>.norm_h_w / norm_d_w` |
++| `blk.{l}.halt_fc1_w` | F32 `[2*n_embd+1, H]` | `fc1.weight` 的主列（去掉了遍次 one-hot 列） |
++| `blk.{l}.halt_fc1_pass` | F32 `[H, max_passes]` | `fc1.weight` 的遍次列转置存成按 pass 连续，便于按 pass 取行做 bias |
++| `blk.{l}.halt_fc1_b` / `halt_fc2_w` / `halt_fc2_b` / `halt_pass_bias` | F32 | `fc1.bias [H]`, `fc2.weight [H,1]`, `fc2.bias [1]`, `pass_bias [max_passes-1]` |
++
++`loop_*` 与 `halt_*` 张量在转换/量化时始终保持 **F32**（`tensor_force_quant` + `llama-quant.cpp` 双重保护）。
++
++### 1.3 展开与状态槽
++
++按物理层顺序：非循环层占 1 槽；循环块 `(start,len,max)` 占 `len*max` 槽（遍 0..max-1，每遍内 `start..start+len-1`）。V2：6 个全注意力 KV 槽、GDN/conv 状态 30（canonical）或 39（max）槽；每槽独立，张量只加载 24 个物理层后按 `slot_to_phys` 复制层结构。
++
++### 1.4 图执行语义（与 `ft_v2/model_v2.py` 对齐）
++
++每个循环块每遍 `r` 执行一次带 **per-token shadow mask** 的 `_trio_pass` 等价图：
++
++- 真实遍（shadow=0）：`h_in = h + iter_embed[r]`（若有），三层 GDN 全量计算（含 out_proj/FFN），层间残差；块尾 `h = h_cur*g_r + h_base*(1-g_r)`（若有 loop_gate）。
++- shadow 遍（shadow=1）：复用上一真实遍冻结的投影（qkv/beta/alpha），只推进该槽位 conv/GDN 状态，**投影/FFN/out_proj 结果丢弃、hidden 不变**（但 decider 仍在 shadow hidden 上算 hazard，与参考一致）。
++- **预填锁死 canonical**：`dynamic=false` 的 token 在 `r >= canon` 时强制 shadow；`dynamic=true` 的 decode token 按模式动态决定。
++- 模式（`llama_looptrans_mode`）：
++  - `CANONICAL`：忽略动态标记，全部 token 按 canonical 调度。
++  - `SOFT`：decode token 跑满 `max` 遍真实遍；每遍出口 `BlockHaltingDecider` 输出 hazard，stick-breaking 得到 `w_soft`；输出 hidden 为各遍 hidden 的 `w_soft` 加权和；预填行取 canonical 末遍。
++  - `SOFT_ST`：在 `SOFT` 基础上按 cumsum ≥ threshold 取硬选择 `w_hard`，`w_use = (1-eps)*(w_hard - w_soft + w_soft) + eps*w_soft`（默认 `eps=0.05`）。
++  - `HARD_GREEDY`：逐遍因果停步；累计停步概率 ≥ threshold 的 token 后续遍转 shadow；各 token 最终 hidden 即其停步深度处 hidden（默认推理模式）。
++  - `COMMITTED`：按给定逐 token、逐块深度（batch setter 或 `fixed_depths` 回退，0=canonical）执行真实/ shadow 遍；不依赖 decider。
++- `BlockHaltingDecider` 数值等价：`u_h = h_cand / sqrt(mean(h_cand^2)+1e-6) * norm_h_w`，`u_d` 同理作用于 `df = h_cand - h_prev`，`motion = ||df||/(||h_prev||+1e-6)`，`fc1([u_h,u_d,motion])` + pass 列 + bias → silu → fc2 + fc2_b + pass_bias → sigmoid → clamp`[1e-6, 1-1e-6]`。每块必须同时存在完整 7 类（8 张量，含拆分后的 fc1）decider，否则加载报错；模式需要 decider 但模型没有时自动回退 canonical 并只警告一次。
++- 图中 per-token 掩码按 ubatch 的 seq-major token 顺序 reshape 到 `[1,T,S]` / `[1,1,T,S]`，支持多序列同批；已用双序列同批实验验证与单序列逐位一致。
++
++### 1.5 运行 API 与命令行
++
++声明在 `src/llama-ext.h`（staging API）：
++
++```c++
++enum llama_looptrans_mode {
++  LLAMA_LOOPTRANS_MODE_CANONICAL = 0,
++  LLAMA_LOOPTRANS_MODE_SOFT = 1,
++  LLAMA_LOOPTRANS_MODE_SOFT_ST = 2,
++  LLAMA_LOOPTRANS_MODE_HARD_GREEDY = 3,
++  LLAMA_LOOPTRANS_MODE_COMMITTED = 4,
++};
++struct llama_looptrans_params {
++  enum llama_looptrans_mode mode;
++  float halt_threshold;      // default 0.5
++  float st_mix_eps;          // default 0.05
++  int32_t fixed_depths[4];   // per-loop-block fallback for COMMITTED, 0 = canonical
++};
++llama_looptrans_params llama_looptrans_default_params(void);
++void llama_looptrans_set_params(llama_context * ctx, const llama_looptrans_params * p);
++bool llama_batch_ext_set_looptrans_dynamic(llama_batch_ext * b, int32_t idx, bool dynamic);
++bool llama_batch_ext_set_looptrans_depth(llama_batch_ext * b, int32_t idx, int32_t block, int32_t depth);
++```
+ 
+-展开顺序与 `build/model` 的 C++/PyTorch 参考一致：按物理层顺序走，遇到循环块时跑 `max` 遍、每遍 `len` 层（`start, start+1, start+len-1`），之后继续 `start+len`（即 `l+3` 全注意力）。全注意力槽位始终 6 个；GDN 状态槽位 30（canonical 36 层）或 39（V2 max 45 层）。
++- 上下文默认 `mode=HARD_GREEDY, threshold=0.5, st_mix_eps=0.05`。
++- batch 里未标记 `looptrans_dynamic=true` 的 token 一律视为预填、锁死 canonical；动态 token 才走模式规则。
++- server 自动把**最终 prompt token**（产生首 logits 的那个）和所有生成 token 标为 dynamic；CLI 经 `common_batch_get_one` 同样标记每批最后一个 token。
++- 新增命令行参数（server / cli / completion 通用）：`--looptrans-mode`、`--looptrans-threshold`、`--looptrans-st-mix-eps`、`--looptrans-depths d0,d1,d2`。
++- 图输入 `lt_dynamic` / `lt_depth` 在 mode/参数/动态标记变化时强制重建；同拓扑 decode 步可复用图（`can_reuse` 已实现）。
+ 
+-### 1.3 图执行语义
++---
+ 
+-- **canonical 预填**：对每个循环块，`r < canon` 的遍执行完整层（norm → GDN 投影 → conv + GDN 递归 → 输出投影/FFN → 残差）；`r >= canon` 的遍是 **shadow pass**：用上一真实遍冻结的投影（`qkv`、`beta_raw`、`alpha_raw`）只推进该槽位的 conv/GDN 状态，**不更新隐状态、不算 out_proj/FFN**。
+-- **`iter_embed` / `loop_gate`**：`r < canon` 时先 `h = h + iter_embed[r]`；层组结束后 `h = h_cur * g_r + h_before * (1 - g_r)`（全 `g=1` 时与逐位参考一致）。
+-- **状态隔离**：每个逻辑槽位独立 KV（6 个全注意力槽）和独立 GDN 递归/卷积状态；`llama_memory_hybrid` 按逻辑槽过滤。
+-- **张量别名**：`load_arch_tensors` 只读 24 个物理层；加载后按 `slot_to_phys` 复制层结构到 36/45 个逻辑槽。
+-- **没有改上游默认行为**；`looptrans` 是独立 arch，不碰 `qwen35`。
++## 2. 已验证（本机 CPU + Intel Arc Vulkan）
+ 
+----
++除特别说明，测试输入为 26 个 token：
++`ids = 248045,846,198,3710,369,220,16,22,2942,220,16,24,30,6712,279,21261,13,248046,198,248045,846,198,3710,369,220,16,24`。
++模型未训完，输出本是“鬼话”，这里只锁定**各实现吐的鬼话一致**。
+ 
+-## 2. 已验证（本机 CPU + 核显 Vulkan）
++自造 V2 动态载荷（`tools/looptrans/make_fake_v2.py`，与真实 `dynamic_loop_v2.safetensors` 同键名同形状）：
+ 
+-测试输入固定为 26 个 token（`ids = 248045,846,198,3710,369,220,16,22,2942,220,16,24,30,6712,279,21261,13,248046,198,248045,846,198,3710,369,220,16,24`）。模型未训完，输出本来就是“鬼话”，这里只锁定**各实现吐的鬼话一致**。
++- `/tmp/looptrans-v2-model`：seed 0，`iter_embed`/`block_loop_gates`/halting_deciders（fc2 scale=0.05，默认 pass_bias）
++- `/tmp/looptrans-v2-model-rand`：seed 7，fc2 scale=0.3
++- `/tmp/looptrans-v2-model-mid`：seed 11，fc2 scale=0.03，pass_bias=0（产生真正的逐词深度分化：参考实现最后 6 个动态 token 深度为 `{4:2, 8:2, 12:1}`）
+ 
+ | 对照 | 结果 |
+ |---|---|
+-| **t0599M（36 槽）PyTorch `ft/model_loop.py` vs llama.cpp BF16 CPU** | maxabs **0.178** / rmse **0.042**（logit std 2.19）；top-5 相同；greedy 6 词完全相同：`2942 220 16 22 30 6712` |
+-| **假 V2 动态载荷（45 槽，seed=0 随机 iter_embed/gates）PyTorch `LoopedQwen35V2.forward_ponder_from_3` vs llama.cpp BF16 CPU** | maxabs **0.123** / rmse **0.025**；top-5 相同；greedy 6 词完全相同：`2942 220 16 22 30 248046` |
+-| **BF16 CPU vs 本机 Intel Arc 核显 Vulkan**（t0599M 与 V2 45 槽各测一遍） | top-5 / greedy 一致，logit 差约 0.01–0.1（BF16 归约差异）；Vulkan 分配：model 3590.42 MiB + RS 41.74 MiB + KV 6.00 MiB + compute 501.52 MiB |
+-| **Q8_0**（V2 45 槽） | top-5 与 BF16 完全同序；`loop_iter_embed` / `loop_gate` 保持 F32 |
+-| **Q4_K_M**（V2 45 槽，1.28 GB） | argmax 与 greedy 前 4 词相同；top-5 轻微重排；loop 张量保持 F32 |
+-| **llama-server `-np 2` 并发 + prompt cache**（CPU，BF16 t0599M） | 两个并发请求在 ~1.05 s 内完成（单请求 ~1.05 s，确实是多槽并行）；同 prompt 再发一次 `cache_n=18, prompt_n=4`，返回文本与首次完全一致 |
+-| **GGUF 元数据** | `looptrans.block_count=24`、`depth=36`（V2=45）、`recurrent_layers` 24 项、`tokenizer.ggml.pre=qwen35` |
++| **t0599M（36 槽）PyTorch `ft/model_loop.py` vs llama.cpp BF16 CPU** | maxabs 0.178 / rmse 0.042；top-5 相同；greedy 6 词一致 `2942 220 16 22 30 6712` |
++| **V2 假载荷（45 槽）canonical 前向** | maxabs 0.12 / rmse 0.024；top-5 相同；greedy 一致 |
++| **committed 固定深度**（111/222/232/343/123/333，decode-last 4） | maxabs 0.126–0.192 / rmse 0.022–0.037；argmax 全同；greedy 与参考一致 |
++| **committed 逐 token 随机深度**（含非相邻 decode 位置） | maxabs 0.119–0.157 / rmse 0.021–0.034；argmax 相同 |
++| **mid 载荷 soft / soft_st / hard_greedy**（threshold 0.3/0.5/0.7） | maxabs 0.10–0.145 / rmse 0.019–0.033；threshold=0.3 时 argmax 从 2942 翻到 220，两侧同步翻；greedy 5 步全一致（如 hard_greedy thr=0.3：`220 16 220 16 220`） |
++| **V2 动态 greedy 多步**（hard_greedy / soft / soft_st / committed 各 4–6 步） | llama.cpp 逐 token 增量解码（预填一次 + 单 token decode）与 torch 整段重算参考**逐词一致**；带 mid 载荷 committed 1,2,1 与 2,3,2 产生不同序列且各自与参考一致 |
++| **本机 Intel Arc 核显 Vulkan**（mid 载荷 canonical / committed / soft / soft_st / hard_greedy） | 全部跑通；CPU vs GPU logit 差约 0.01–0.02，argmax/greedy 一致 |
++| **多序列同批（2 seq）** | 双序列同批预填（其中一序列最后一个 token 动态、另一序列全预填锁死）与单序列运行 logit **逐位 0.0 差**；双序列同批 decode 下一词与单序列 greedy 第 2 词一致 |
++| **llama-server `-np 2` 并发 + prompt cache**（mid 载荷，默认 hard_greedy） | 两个不同 prompt 并发完成（wall ~1.24 s）；各自返回 token 与单序列 parity 工具一致；同 prompt 重复请求 `tokens_cached=29`、prompt_n 从 22 降到 4、返回 token 完全一致 |
++| **server CLI 参数** `--looptrans-mode committed --looptrans-depths 1,2,1` / `--looptrans-mode soft_st --looptrans-threshold 0.3` | 12 词 greedy 与 parity 工具对应模式完全一致（验证图复用路径） |
++| **Q8_0 / Q4_K_M**（mid 载荷） | `loop_*`/`halt_*` 全部保持 F32；Q8_0 greedy 6 词与 BF16 一致；Q4_K_M 因量化误差在第 3 词开始分叉（未训模型正常） |
++| **t0599M 无 decider 模型** | 默认 hard_greedy/soft 收到 dynamic 标记时自动回退 canonical（logits 与 canonical 逐位相同）并只警告一次；committed 深度可正常工作 |
++| **GGUF 元数据** | `depth=45`（V2）/36（t0599M）、`halt_hidden=256`、314 张量（V2 含 6+24 动态张量） |
++
++自动对照脚本：
+ 
+-> 核显 Vulkan 编译需要较新的 Vulkan-Headers（系统 1.3.204 的 headers 缺 EXT 特性结构）；本地用 `-DVulkan_INCLUDE_DIR=/tmp/Vulkan-Headers-main/include` + `sudo apt install libvulkan-dev` 通过。Jetson 上还没有测 CUDA / sm_87。
++```bash
++python3 tools/looptrans/check_parity.py \
++  --gguf /tmp/looptrans-v2-mid-bf16.gguf \
++  --dynamic-dir /tmp/looptrans-v2-model-mid \
++  --cases canonical,committed,soft,soft_st,hard_greedy --greedy 4
++```
++输出全部 `[PASS]`（当前 mid 载荷：maxabs 0.115–0.136 / rmse 0.022–0.026，greedy 全同）。
+ 
+ ---
+ 
+@@ -78,29 +145,29 @@ cmake --build build-cpu -j16 --target llama-cli llama-server llama-quantize
+ g++ -O2 -std=c++17 -Iinclude -Iggml/include tools/looptrans-parity.cpp \
+     -Lbuild-cpu/bin -Wl,-rpath,$PWD/build-cpu/bin -lllama -lggml -lggml-base -o /tmp/looptrans-parity
+ 
+-# 2) 转换 base t0599M
+-python3 convert_hf_to_gguf.py ../loop-q35/build/model \
+-    --outfile /tmp/looptrans-t0599M-bf16.gguf --outtype bf16
+-
+-# 3) 假 V2 Plan-A 动态载荷（随机 iter_embed/gates, seed 0）
+-python3 tools/looptrans/make_fake_v2.py --base-dir ../loop-q35/build/model --out-dir /tmp/looptrans-v2-model
+-python3 convert_hf_to_gguf.py /tmp/looptrans-v2-model \
+-    --outfile /tmp/looptrans-v2-bf16.gguf --outtype bf16
+-# 量化（loop 张量保持 F32）
+-./build-cpu/bin/llama-quantize /tmp/looptrans-v2-bf16.gguf /tmp/looptrans-v2-q4_k_m.gguf Q4_K_M
++# 2) 转换 base t0599M（canonical 36 槽）
++python3 convert_hf_to_gguf.py ../loop-q35/build/model --outfile /tmp/looptrans-t0599M-bf16.gguf --outtype bf16
+ 
+-# 4) llama 侧 logits / greedy
+-IDS=248045,846,198,3710,369,220,16,22,2942,220,16,24,30,6712,279,21261,13,248046,198,248045,846,198,3710,369,220,16,24
+-/tmp/looptrans-parity /tmp/looptrans-v2-bf16.gguf $IDS --dump-logits /tmp/llama_logits.bin --greedy 6
++# 3) 造一个假 V2 Plan-A 动态载荷（含 halting_deciders）并转换（45 槽）
++python3 tools/looptrans/make_fake_v2.py --base-dir ../loop-q35/build/model \
++    --out-dir /tmp/looptrans-v2-model-mid --decider-fc2-scale 0.03 --pass-bias-scale 0.0 --seed 11
++python3 convert_hf_to_gguf.py /tmp/looptrans-v2-model-mid \
++    --outfile /tmp/looptrans-v2-mid-bf16.gguf --outtype bf16
++./build-cpu/bin/llama-quantize /tmp/looptrans-v2-mid-bf16.gguf /tmp/looptrans-v2-mid-q8_0.gguf Q8_0
+ 
+-# 5) PyTorch 参考
+-python3 tools/looptrans/ref_forward.py --loop-q35-dir ../loop-q35 --ids $IDS --greedy 6
++# 4) 单次 parity + greedy
++IDS=248045,846,198,3710,369,220,16,22,2942,220,16,24,30,6712,279,21261,13,248046,198,248045,74455,198
++/tmp/looptrans-parity /tmp/looptrans-v2-mid-bf16.gguf $IDS --mode hard_greedy --decode-last 1 --threshold 0.5 --greedy 6
+ python3 tools/looptrans/ref_forward.py --loop-q35-dir ../loop-q35 \
+-    --dynamic-dir /tmp/looptrans-v2-model --ids $IDS --out /tmp/ref_v2.npy --greedy 6
++    --dynamic-dir /tmp/looptrans-v2-model-mid --ids $IDS --mode hard_greedy --decode-last 1 --greedy 6
+ 
+-# 6) 多槽 server + prompt cache
+-./build-cpu/bin/llama-server -m /tmp/looptrans-t0599M-bf16.gguf -c 2048 -np 2 --port 18123 -t 8 &
+-# 两个并发 /completion，再重复一次观察 cache_n > 0
++# 5) 自动对照（覆盖全部推理模式）
++python3 tools/looptrans/check_parity.py --gguf /tmp/looptrans-v2-mid-bf16.gguf \
++    --dynamic-dir /tmp/looptrans-v2-model-mid --cases canonical,committed,soft,soft_st,hard_greedy
++
++# 6) server 动态模式（默认 hard_greedy；自动标记生成 token 与末 prompt token 为 dynamic）
++./build-cpu/bin/llama-server -m /tmp/looptrans-v2-mid-bf16.gguf -c 2048 -np 2 --port 18123 -t 8
++# 可选：--looptrans-mode committed --looptrans-depths 1,2,1  /  --looptrans-mode soft_st --looptrans-threshold 0.3
+ 
+ # 7) 核显 Vulkan（可选）
+ cmake -B build-vulkan -DGGML_VULKAN=ON -DGGML_CUDA=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+@@ -109,20 +176,29 @@ cmake -B build-vulkan -DGGML_VULKAN=ON -DGGML_CUDA=OFF -DLLAMA_BUILD_EXAMPLES=OF
+ cmake --build build-vulkan -j16 --target llama
+ g++ -O2 -std=c++17 -Iinclude -Iggml/include tools/looptrans-parity.cpp \
+     -Lbuild-vulkan/bin -Wl,-rpath,$PWD/build-vulkan/bin -lllama -lggml -lggml-base -o /tmp/looptrans-parity-vk
+-/tmp/looptrans-parity-vk /tmp/looptrans-v2-bf16.gguf $IDS --ngl 99 --greedy 6
++/tmp/looptrans-parity-vk /tmp/looptrans-v2-mid-bf16.gguf $IDS --mode hard_greedy --decode-last 6 --ngl 99 --greedy 6
+ ```
+ 
+ ---
+ 
+-## 4. 还没做的（按 V2 Plan-A 的欠账）
+-
+-1. **逐词 halting / 动态深度**：
+-   - 转换器目前**跳过** `halting_deciders.*`（只打 warning）；GGUF 里没有它。
+-   - 图里每个 token 走统一 canonical 深度（`r < canon` full，`r >= canon` shadow），没有 per-row mask、没有 `BlockHaltingDecider` 的 hazard MLP、没有 stick-breaking / committed depths。
+-   - 下一阶段：把 decider 张量（`norm_h_w/norm_d_w/fc1/fc2/pass_bias`）写入 GGUF；在图内按 pass 计算 hazard；用 per-row mask 替换当前 uniform full/shadow 分支（状态按槽位本来就独立，行级 mask 主要影响 hidden/投影选择）；`committed` 深度可直接作为请求参数输入。
+-2. **旧版 `model.loop_gates` / `alpha0`**：t0599M 里全为 1.0 / 1.0，草稿视作惰性；非 1.0 会直接报错，不做静默忽略。
+-3. **回滚/推测解码**：`llm_arch_supports_rs_rollback` 暂未加入 `looptrans`，`n_rs_seq` 会被夹到 0；server 的 prompt cache 走整段状态快照（已验证可用），token 级 KV shift（`--cache-reuse`）对 hybrid/recurrent 本身会被上游禁用。
+-4. **MTP/nextn**：不支持；转换器设 `no_mtp=True`，只导出 24 个物理层。
+-5. **Jetson CUDA 未实机验证**：图上 GDN 走的是上游 `qwen35` 的同一套 `gated_delta_net` 算子，sm_87 编译与数值待板子空闲后跑；预期内存：Q4_K_M 权重 ~1.28 GB + RS ~42 MiB + KV ~6 MiB + compute ~0.5 GB，7.4 GB 统一内存足够；BF16 约 3.76 GB 仍可但更紧。
+-6. **性能调优空间**：shadow pass 已跳过投影/FFN；后续可以把 batch 按深度分桶、把多层状态更新融合，或为 `loop_gate/iter_embed` 做常量折叠；目前先保证与参考实现一致，未做打常数。
++## 4. 转换约定（`conversion/looptrans.py`）
++
++- 读取 `config.json` 的 `loop.loops` / `loop_manifest.json` 得到 `[start,len,canon]`；若存在 `dynamic_loop_v2.json`，用其 `canonical_depths` / `max_depths` 覆盖 canon/max，`depth` 写入展开后的 max 槽数。
++- 注入 `dynamic_loop_v2.safetensors` 里的 `iter_embed.<l>`、`block_loop_gates.<l>`、`halting_deciders.<l>.*`；校验每块 decider 完整（7 个键）与形状（`fc1.weight [H, 2D+1+R]`、`fc2.weight [1,H]`、`pass_bias [R-1]` 等），并校验所有块 H 一致；写出 `halt_hidden=H`。
++- `halting_deciders.<l>.fc1.weight` 被拆成 `halt_fc1_w`（主列 `[H,2D+1]`）与 `halt_fc1_pass`（遍次列转置 `[R,H]`），运行时用后者按 pass 取行当 bias，避免在图里拼 one-hot 常量（也兼容 CUDA 不支持的 ARANGE）。
++- 所有动态张量 F32；`model.loop_gates` / 旧版 gates 仅告警，不做执行。
++- `halting_deciders` 缺失时只转换 `iter_embed/gates`；运行时 canonical/committed 仍可用，需要 decider 的模式回退 canonical。
++
++---
++
++## 5. 尚未实现 / 已知限制
++
++1. **`hard_sample`（Bernoulli 随机停步，训练期 REINFORCE 用）未实现**：推理侧只提供确定性模式（soft/soft_st/hard_greedy/committed）；随机停步在部署不需要。
++2. **未暴露逐 token chosen depths / hazard 输出 API**：当前用 logits/greedy 对照 + committed 深度显式回放间接验证决定路径；如板端需要回传每步深度，可加一个 graph output 张量/API。
++3. **旧版 `model.loop_gates` 必须全 1.0；`alpha0` 惰性**：非 1.0 gates 直接报错；alpha0 告警。
++4. **硬约束：最后物理层不能在循环块内**（否则末层裁剪与循环块 loop_gate 形状冲突）；加载时校验报错，V2 布局满足（loop 块止于物理层 14，末层 23 是普通全注意力）。
++5. **CUDA/Jetson 未实机验证**：图中新算子均为 llama.cpp 已有算子（`mul_mat`、`silu`、`sigmoid`、`step`、`sum_rows`、`sqrt`、`div`、`concat`、`clamp`、`sqr`、`scale_bias`、`reshape/view` 等），未使用 ARANGE；待板卡空闲后编译 sm_87 并复跑 `check_parity.py`。预期内存：Q4_K_M ~1.28 GB 权重 + RS ~42 MiB（45 槽）+ KV ~6 MiB + compute ~0.5 GB。
++6. **性能调优未做**：动态模式按参考语义对 shadow 行也算了投影/FFN（与参考实现一致），shadow pass 状态仍推进；后续可做行级跳过/融合、按深度分桶；目前先保行为正确。
++7. **未接 rs_rollback / MTP / 推测解码**：`n_rs_seq` 对 looptrans 仍夹到 0；MTP 不支持；prompt cache 走整段状态快照（已验证可用且输出一致）。
++8. **真实训练完成的 V2 导出尚未到位**：当前用同契约的假动态载荷（`make_fake_v2.py`）验证；真实 `export_v2.py` 产物可直接用同一转换器（键名/形状一致）。
+ 
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 84c4138..f77bdb8 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1758,6 +1758,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+                                    string_format("error: unknown value for --flash-attn: '%s'\n", value.c_str()));
+                            }
+                        }).set_env("LLAMA_ARG_FLASH_ATTN"));
++    add_opt(common_arg(
++        {"--looptrans-mode"}, "MODE",
++        "LoopTransV2 dynamic loop mode: canonical, soft, soft_st, hard_greedy (default), committed",
++        [](common_params & params, const std::string & value) {
++            params.looptrans_mode = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--looptrans-threshold"}, "F",
++        string_format("LoopTransV2 hard halting threshold (default: %.2f)", params.looptrans_threshold),
++        [](common_params & params, const std::string & value) {
++            params.looptrans_threshold = std::stof(value);
++        }
++    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--looptrans-st-mix-eps"}, "F",
++        string_format("LoopTransV2 soft_st mix epsilon (default: %.2f)", params.looptrans_st_mix_eps),
++        [](common_params & params, const std::string & value) {
++            params.looptrans_st_mix_eps = std::stof(value);
++        }
++    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--looptrans-depths"}, "d0,d1,d2",
++        "LoopTransV2 per-loop-block depths for --looptrans-mode committed (0 = canonical)",
++        [](common_params & params, const std::string & value) {
++            params.looptrans_depths = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"-p", "--prompt"}, "PROMPT",
+         "prompt to start generation with; for system message, use -sys",
+diff --git a/common/common.cpp b/common/common.cpp
+index 5cd1fcb..ba3aaa6 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1510,6 +1510,40 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+         }
+     }
+ 
++    {
++        llama_looptrans_params lt = llama_looptrans_default_params();
++        const std::string & mode = params.looptrans_mode;
++        if (mode == "canonical") {
++            lt.mode = LLAMA_LOOPTRANS_MODE_CANONICAL;
++        } else if (mode == "soft") {
++            lt.mode = LLAMA_LOOPTRANS_MODE_SOFT;
++        } else if (mode == "soft_st") {
++            lt.mode = LLAMA_LOOPTRANS_MODE_SOFT_ST;
++        } else if (mode == "committed") {
++            lt.mode = LLAMA_LOOPTRANS_MODE_COMMITTED;
++        } else if (mode == "hard_greedy" || mode.empty()) {
++            lt.mode = LLAMA_LOOPTRANS_MODE_HARD_GREEDY;
++        } else {
++            COM_WRN("unknown --looptrans-mode '%s', using hard_greedy\n", mode.c_str());
++            lt.mode = LLAMA_LOOPTRANS_MODE_HARD_GREEDY;
++        }
++        lt.halt_threshold = params.looptrans_threshold;
++        lt.st_mix_eps     = params.looptrans_st_mix_eps;
++        if (!params.looptrans_depths.empty()) {
++            int b = 0;
++            std::string item;
++            std::stringstream ss(params.looptrans_depths);
++            while (std::getline(ss, item, ',') && b < 4) {
++                try {
++                    lt.fixed_depths[b++] = std::max(0, std::min(127, std::stoi(item)));
++                } catch (...) {
++                    COM_WRN("invalid --looptrans-depths value '%s'\n", item.c_str());
++                }
++            }
++        }
++        llama_looptrans_set_params(lctx, &lt);
++    }
++
+     if (!params.lora_init_without_apply) {
+         common_set_adapter_lora(lctx, params.lora_adapters);
+     }
+@@ -2350,11 +2384,35 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
+         if (t.attn_scope != 0 && !llama_batch_ext_set_attn_scope(res, idx, t.attn_scope)) {
+             GGML_ABORT("%s: failed to set the attention scope of the entry at index %d\n", __func__, i);
+         }
++        if (t.lt_dynamic && !llama_batch_ext_set_looptrans_dynamic(res, idx, true)) {
++            GGML_ABORT("%s: failed to set the looptrans dynamic flag of the entry at index %d\n", __func__, i);
++        }
++        for (int b = 0; b < 4; ++b) {
++            if (t.lt_depth[b] > 0 && !llama_batch_ext_set_looptrans_depth(res, idx, b, t.lt_depth[b])) {
++                GGML_ABORT("%s: failed to set the looptrans depth of the entry at index %d\n", __func__, i);
++            }
++        }
+     }
+ 
+     return res;
+ }
+ 
++bool common_batch::set_looptrans_dynamic(int32_t idx, bool value) {
++    if (idx < 0 || idx >= size()) {
++        return false;
++    }
++    tokens[idx].lt_dynamic = value;
++    return true;
++}
++
++bool common_batch::set_looptrans_depth(int32_t idx, int32_t block, int32_t depth) {
++    if (idx < 0 || idx >= size() || block < 0 || block >= 4 || depth < 0 || depth > 127) {
++        return false;
++    }
++    tokens[idx].lt_depth[block] = (int8_t) depth;
++    return true;
++}
++
+ common_batch common_batch_get_one(llama_context * ctx, const llama_token * tokens, int32_t n_tokens) {
+     common_batch batch(ctx);
+ 
+@@ -2367,6 +2425,11 @@ common_batch common_batch_get_one(llama_context * ctx, const llama_token * token
+         pos++;
+     }
+ 
++    if (n_tokens > 0) {
++        // LoopTransV2 Plan-A: the token producing logits (and generated tokens) is dynamic
++        batch.set_looptrans_dynamic(n_tokens - 1, true);
++    }
++
+     return batch;
+ }
+ 
+diff --git a/common/common.h b/common/common.h
+index 84b507d..c781adf 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -532,6 +532,12 @@ struct common_params {
+     enum llama_attention_type    attention_type    = LLAMA_ATTENTION_TYPE_UNSPECIFIED; // attention type for embeddings
+     enum llama_flash_attn_type   flash_attn_type   = LLAMA_FLASH_ATTN_TYPE_AUTO; // whether to use Flash Attention
+ 
++    // looptrans (LoopTransV2 Plan-A) runtime controls
++    std::string looptrans_mode       = "hard_greedy"; // canonical|soft|soft_st|hard_greedy|committed
++    float       looptrans_threshold  = 0.5f;
++    float       looptrans_st_mix_eps = 0.05f;
++    std::string looptrans_depths     = ""; // per-block committed depths, e.g. "2,3,2"
++
+     struct common_params_sampling    sampling;
+     struct common_params_speculative speculative;
+     struct common_params_diffusion   diffusion;
+@@ -1136,6 +1142,8 @@ struct common_batch {
+         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
+         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
+         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
++        bool         lt_dynamic = false; // see llama_batch_ext_set_looptrans_dynamic()
++        std::array<int8_t, 4> lt_depth = {0, 0, 0, 0}; // see llama_batch_ext_set_looptrans_depth()
+     };
+ 
+     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
+@@ -1168,6 +1176,9 @@ struct common_batch {
+ 
+     bool set_output(int32_t idx, bool value);
+ 
++    bool set_looptrans_dynamic(int32_t idx, bool value);
++    bool set_looptrans_depth(int32_t idx, int32_t block, int32_t depth);
++
+     // attach a token embedding to the entry at idx, can only be set once per entry
+     bool set_embd(int32_t idx, llama_embd embd);
+ 
+diff --git a/conversion/looptrans.py b/conversion/looptrans.py
+index 6109a5f..b4f5cae 100644
+--- a/conversion/looptrans.py
++++ b/conversion/looptrans.py
+@@ -42,9 +42,9 @@ class LoopTransModel(Qwen3_5TextModel):
+         loops = [[start, len, repeats], ...]   # e.g. [[4,3,2],[8,3,3],[12,3,2]]
+ 
+     LoopTransV2 Plan-A exports add dynamic_loop_v2.{json,safetensors} carrying
+-    iter_embed and block_loop_gates (and halting_deciders, not yet wired into the
+-    runtime draft).  max_passes then exceeds canon (e.g. 2/3/2 -> 3/4/3) and the
+-    expanded depth grows from 36 to 45 logical slots.
++    iter_embed, block_loop_gates and halting_deciders.  max_passes then exceeds
++    canon (e.g. 2/3/2 -> 3/4/3) and the expanded depth grows from 36 to 45
++    logical slots.
+     """
+ 
+     model_arch = gguf.MODEL_ARCH.LOOPTRANS
+@@ -54,6 +54,7 @@ class LoopTransModel(Qwen3_5TextModel):
+         self._lt_dir = Path(dir_model)
+         self._lt_blocks: list[dict[str, int]] | None = None
+         self._lt_meta: dict[str, Any] = {}
++        self._lt_halt_hidden: int | None = None
+         super().__init__(dir_model, *args, **kwargs)
+         self._lt_blocks, self._lt_meta = self._read_loop_spec()
+         self._inject_dynamic_tensors()
+@@ -133,7 +134,7 @@ class LoopTransModel(Qwen3_5TextModel):
+         max_by_start = {b["start"]: b["max"] for b in self._lt_blocks or []}
+         n_embd = int(self.hparams["hidden_size"])
+         injected = 0
+-        skipped_halt = 0
++        halt_by_blk: dict[int, dict[str, torch.Tensor]] = {}
+         for key, tensor in sorted(data.items()):
+             if key.startswith("iter_embed."):
+                 blk = int(key.split(".", 1)[1])
+@@ -158,18 +159,66 @@ class LoopTransModel(Qwen3_5TextModel):
+                 self.model_tensors[key] = (lambda t=tensor: t)
+                 injected += 1
+             elif key.startswith("halting_deciders."):
+-                # draft: halting MLPs are exported but not yet executed by the runtime
+-                skipped_halt += 1
++                rest = key[len("halting_deciders."):]
++                if "." not in rest:
++                    raise ValueError(f"{key}: malformed halting_deciders key")
++                blk_s, suffix = rest.split(".", 1)
++                blk = int(blk_s)
++                if blk not in max_by_start:
++                    raise ValueError(f"{key}: block {blk} is not in the loop schedule")
++                halt_by_blk.setdefault(blk, {})[suffix] = tensor
++                self.model_tensors[key] = (lambda t=tensor: t)
++                injected += 1
+             else:
+                 logger.warning("looptrans: ignoring unknown dynamic tensor %s", key)
+ 
++        # validate the halting deciders as a complete per-block set and derive the hidden dim
++        halt_suffixes = {
++            "norm_h_w", "norm_d_w", "fc1.weight", "fc1.bias",
++            "fc2.weight", "fc2.bias", "pass_bias",
++        }
++        halt_hidden: int | None = None
++        for blk, tensors in sorted(halt_by_blk.items()):
++            missing = halt_suffixes - set(tensors)
++            if missing:
++                raise ValueError(
++                    f"halting_deciders.{blk}: incomplete set, missing {sorted(missing)}"
++                )
++            maxp = max_by_start[blk]
++            in_dim = 2 * n_embd + 1 + maxp
++            fc1 = tensors["fc1.weight"]
++            if fc1.ndim != 2 or fc1.shape[1] != in_dim:
++                raise ValueError(
++                    f"halting_deciders.{blk}.fc1.weight: expected [H, {in_dim}], got {tuple(fc1.shape)}"
++                )
++            hidden = int(fc1.shape[0])
++            expected = {
++                "norm_h_w": (n_embd,),
++                "norm_d_w": (n_embd,),
++                "fc1.weight": (hidden, in_dim),
++                "fc1.bias": (hidden,),
++                "fc2.weight": (1, hidden),
++                "fc2.bias": (1,),
++                "pass_bias": (maxp - 1,),
++            }
++            for suf, shape in expected.items():
++                got = tuple(tensors[suf].shape)
++                if got != shape:
++                    raise ValueError(
++                        f"halting_deciders.{blk}.{suf}: expected {list(shape)}, got {list(got)}"
++                    )
++            if halt_hidden is None:
++                halt_hidden = hidden
++            elif halt_hidden != hidden:
++                raise ValueError(
++                    f"halting_deciders.{blk}: hidden {hidden} differs from other blocks ({halt_hidden})"
++                )
++        self._lt_halt_hidden = halt_hidden
++        if halt_hidden is not None:
++            logger.info("looptrans: halting_deciders present (hidden=%d)", halt_hidden)
++
+         if injected:
+             logger.info("looptrans: injected %d dynamic tensor(s) from %s", injected, path.name)
+-        if skipped_halt:
+-            logger.warning(
+-                "looptrans: skipped %d halting_deciders tensors (runtime halting is draft/TODO)",
+-                skipped_halt,
+-            )
+ 
+     # ------------------------------------------------------------ gguf params
+     def set_gguf_parameters(self):
+@@ -202,6 +251,8 @@ class LoopTransModel(Qwen3_5TextModel):
+ 
+         self.gguf_writer.add_looptrans_schedule(starts, lens, canon, maxp)
+         self.gguf_writer.add_looptrans_depth(depth_max)
++        if self._lt_halt_hidden is not None:
++            self.gguf_writer.add_looptrans_halt_hidden(self._lt_halt_hidden)
+         if self._lt_meta.get("alpha0") is not None:
+             self.gguf_writer.add_looptrans_alpha0(self._lt_meta["alpha0"])
+         gates = self._lt_meta.get("gates")
+@@ -217,7 +268,7 @@ class LoopTransModel(Qwen3_5TextModel):
+ 
+     # ------------------------------------------------------------- tensors
+     def tensor_force_quant(self, name, new_name, bid, n_dims):
+-        if "loop_iter_embed" in new_name or "loop_gate" in new_name:
++        if "loop_iter_embed" in new_name or "loop_gate" in new_name or "halt_" in new_name:
+             return gguf.GGMLQuantizationType.F32
+         return super().tensor_force_quant(name, new_name, bid, n_dims)
+ 
+@@ -236,6 +287,32 @@ class LoopTransModel(Qwen3_5TextModel):
+             yield (self.format_tensor_name(gguf.MODEL_TENSOR.LOOPTRANS_LOOP_GATE, blk, ""), out)
+             return
+         if name.startswith("halting_deciders."):
++            rest = name[len("halting_deciders."):]
++            blk_s, suffix = rest.split(".", 1)
++            blk = int(blk_s)
++            w = data_torch.float()
++            if suffix == "norm_h_w":
++                yield (self.format_tensor_name(gguf.MODEL_TENSOR.LOOPTRANS_HALT_NORM_H, blk, ""), w.contiguous())
++            elif suffix == "norm_d_w":
++                yield (self.format_tensor_name(gguf.MODEL_TENSOR.LOOPTRANS_HALT_NORM_D, blk, ""), w.contiguous())
++            elif suffix == "fc1.weight":
++                # split the pass one-hot columns from the main input columns so the
++                # graph can add the per-pass column as a bias without concatenating a one-hot
++                n_main = 2 * int(self.hparams["hidden_size"]) + 1
++                main = w[:, :n_main].contiguous()
++                pass_w = w[:, n_main:].transpose(0, 1).contiguous()  # [R, H] -> gguf ne = [H, R]
++                yield (self.format_tensor_name(gguf.MODEL_TENSOR.LOOPTRANS_HALT_FC1_W, blk, ""), main)
++                yield (self.format_tensor_name(gguf.MODEL_TENSOR.LOOPTRANS_HALT_FC1_PASS, blk, ""), pass_w)
++            elif suffix == "fc1.bias":
++                yield (self.format_tensor_name(gguf.MODEL_TENSOR.LOOPTRANS_HALT_FC1_B, blk, ""), w.contiguous())
++            elif suffix == "fc2.weight":
++                yield (self.format_tensor_name(gguf.MODEL_TENSOR.LOOPTRANS_HALT_FC2_W, blk, ""), w.contiguous())
++            elif suffix == "fc2.bias":
++                yield (self.format_tensor_name(gguf.MODEL_TENSOR.LOOPTRANS_HALT_FC2_B, blk, ""), w.contiguous())
++            elif suffix == "pass_bias":
++                yield (self.format_tensor_name(gguf.MODEL_TENSOR.LOOPTRANS_HALT_PASS_BIAS, blk, ""), w.contiguous())
++            else:
++                raise ValueError(f"{name}: unsupported halting_deciders tensor")
+             return
+         yield from super().modify_tensors(data_torch, name, bid)
+ 
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index 2c371e1..7f3ef49 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -345,6 +345,7 @@ class Keys:
+         ALPHA0      = "{arch}.looptrans.alpha0"
+         GATES       = "{arch}.looptrans.gates"
+         DEPTH       = "{arch}.looptrans.depth"
++        HALT_HIDDEN = "{arch}.looptrans.halt_hidden"
+ 
+     class Metis:
+         PASS_COUNT               = "{arch}.metis.pass_count"
+@@ -929,6 +930,14 @@ class MODEL_TENSOR(IntEnum):
+     LOOP_FFN_CTRL_FORGET = auto()
+     LOOPTRANS_ITER_EMBED = auto()  # per-block per-pass input embedding
+     LOOPTRANS_LOOP_GATE  = auto()  # per-block per-pass residual blend gate
++    LOOPTRANS_HALT_NORM_H    = auto()  # halting decider hidden-state RMSNorm weight
++    LOOPTRANS_HALT_NORM_D    = auto()  # halting decider delta-state RMSNorm weight
++    LOOPTRANS_HALT_FC1_W     = auto()  # halting decider fc1 main weight [2D+1, H]
++    LOOPTRANS_HALT_FC1_PASS  = auto()  # halting decider fc1 pass-columns weight [R, H] (transposed)
++    LOOPTRANS_HALT_FC1_B     = auto()  # halting decider fc1 bias [H]
++    LOOPTRANS_HALT_FC2_W     = auto()  # halting decider fc2 weight [1, H]
++    LOOPTRANS_HALT_FC2_B     = auto()  # halting decider fc2 bias [1]
++    LOOPTRANS_HALT_PASS_BIAS = auto()  # halting decider per-pass bias [R-1]
+     STREAM_EMBD          = auto()
+     DEPTH_MEM_STATE_WRITE = auto()
+     DEPTH_MEM_META_WRITE = auto()
+@@ -1972,6 +1981,14 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
+     MODEL_TENSOR.LOOP_FFN_CTRL_FORGET:      "blk.{bid}.loop_ffn_ctrl_forget",
+     MODEL_TENSOR.LOOPTRANS_ITER_EMBED:      "blk.{bid}.loop_iter_embed",
+     MODEL_TENSOR.LOOPTRANS_LOOP_GATE:       "blk.{bid}.loop_gate",
++    MODEL_TENSOR.LOOPTRANS_HALT_NORM_H:     "blk.{bid}.halt_norm_h",
++    MODEL_TENSOR.LOOPTRANS_HALT_NORM_D:     "blk.{bid}.halt_norm_d",
++    MODEL_TENSOR.LOOPTRANS_HALT_FC1_W:      "blk.{bid}.halt_fc1_w",
++    MODEL_TENSOR.LOOPTRANS_HALT_FC1_PASS:   "blk.{bid}.halt_fc1_pass",
++    MODEL_TENSOR.LOOPTRANS_HALT_FC1_B:      "blk.{bid}.halt_fc1_b",
++    MODEL_TENSOR.LOOPTRANS_HALT_FC2_W:      "blk.{bid}.halt_fc2_w",
++    MODEL_TENSOR.LOOPTRANS_HALT_FC2_B:      "blk.{bid}.halt_fc2_b",
++    MODEL_TENSOR.LOOPTRANS_HALT_PASS_BIAS:  "blk.{bid}.halt_pass_bias",
+     MODEL_TENSOR.STREAM_EMBD:               "stream_embd",
+     MODEL_TENSOR.DEPTH_MEM_STATE_WRITE:     "depth_mem_state_write",
+     MODEL_TENSOR.DEPTH_MEM_META_WRITE:      "depth_mem_meta_write",
+@@ -7614,6 +7631,14 @@ MODEL_TENSORS[MODEL_ARCH.LOOPTRANS] = [
+     *MODEL_TENSORS[MODEL_ARCH.QWEN35],
+     MODEL_TENSOR.LOOPTRANS_ITER_EMBED,
+     MODEL_TENSOR.LOOPTRANS_LOOP_GATE,
++    MODEL_TENSOR.LOOPTRANS_HALT_NORM_H,
++    MODEL_TENSOR.LOOPTRANS_HALT_NORM_D,
++    MODEL_TENSOR.LOOPTRANS_HALT_FC1_W,
++    MODEL_TENSOR.LOOPTRANS_HALT_FC1_PASS,
++    MODEL_TENSOR.LOOPTRANS_HALT_FC1_B,
++    MODEL_TENSOR.LOOPTRANS_HALT_FC2_W,
++    MODEL_TENSOR.LOOPTRANS_HALT_FC2_B,
++    MODEL_TENSOR.LOOPTRANS_HALT_PASS_BIAS,
+ ]
+ 
+ # tensors that will not be serialized
+diff --git a/gguf-py/gguf/gguf_writer.py b/gguf-py/gguf/gguf_writer.py
+index f69765e..13cf5c7 100644
+--- a/gguf-py/gguf/gguf_writer.py
++++ b/gguf-py/gguf/gguf_writer.py
+@@ -1033,6 +1033,9 @@ class GGUFWriter:
+     def add_looptrans_depth(self, depth: int) -> None:
+         self.add_uint32(Keys.LoopTrans.DEPTH.format(arch=self.arch), int(depth))
+ 
++    def add_looptrans_halt_hidden(self, hidden_dim: int) -> None:
++        self.add_uint32(Keys.LoopTrans.HALT_HIDDEN.format(arch=self.arch), int(hidden_dim))
++
+     def add_metis_pass_count(self, value: int) -> None:
+         self.add_uint32(Keys.Metis.PASS_COUNT.format(arch=self.arch), value)
+ 
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 977cec9..29ca754 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -309,6 +309,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_LOOPTRANS_ALPHA0,                  "%s.looptrans.alpha0"                  },
+     { LLM_KV_LOOPTRANS_GATES,                   "%s.looptrans.gates"                   },
+     { LLM_KV_LOOPTRANS_DEPTH,                   "%s.looptrans.depth"                   },
++    { LLM_KV_LOOPTRANS_HALT_HIDDEN,             "%s.looptrans.halt_hidden"             },
+     { LLM_KV_METIS_PASS_COUNT,                  "%s.metis.pass_count"                  },
+     { LLM_KV_METIS_MEMORY_LENGTH,               "%s.metis.memory_length"               },
+     { LLM_KV_METIS_ROUTE_LENGTH,                "%s.metis.route_length"                },
+@@ -633,6 +634,14 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_LOOP_FFN_CTRL_FORGET,                   "blk.%d.loop_ffn_ctrl_forget" },
+     { LLM_TENSOR_LOOPTRANS_ITER_EMBED,                   "blk.%d.loop_iter_embed" },
+     { LLM_TENSOR_LOOPTRANS_LOOP_GATE,                    "blk.%d.loop_gate" },
++    { LLM_TENSOR_LOOPTRANS_HALT_NORM_H,                  "blk.%d.halt_norm_h" },
++    { LLM_TENSOR_LOOPTRANS_HALT_NORM_D,                  "blk.%d.halt_norm_d" },
++    { LLM_TENSOR_LOOPTRANS_HALT_FC1_W,                   "blk.%d.halt_fc1_w" },
++    { LLM_TENSOR_LOOPTRANS_HALT_FC1_PASS,                "blk.%d.halt_fc1_pass" },
++    { LLM_TENSOR_LOOPTRANS_HALT_FC1_B,                   "blk.%d.halt_fc1_b" },
++    { LLM_TENSOR_LOOPTRANS_HALT_FC2_W,                   "blk.%d.halt_fc2_w" },
++    { LLM_TENSOR_LOOPTRANS_HALT_FC2_B,                   "blk.%d.halt_fc2_b" },
++    { LLM_TENSOR_LOOPTRANS_HALT_PASS_BIAS,               "blk.%d.halt_pass_bias" },
+     { LLM_TENSOR_STREAM_EMBD,                            "stream_embd" },
+     { LLM_TENSOR_DEPTH_MEM_STATE_WRITE,                  "depth_mem_state_write" },
+     { LLM_TENSOR_DEPTH_MEM_META_WRITE,                   "depth_mem_meta_write" },
+@@ -1341,6 +1350,14 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_LOOP_FFN_CTRL_FORGET,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_LOOPTRANS_ITER_EMBED,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_LOOPTRANS_LOOP_GATE,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
++    {LLM_TENSOR_LOOPTRANS_HALT_NORM_H,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
++    {LLM_TENSOR_LOOPTRANS_HALT_NORM_D,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
++    {LLM_TENSOR_LOOPTRANS_HALT_FC1_W,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOPTRANS_HALT_FC1_PASS,    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
++    {LLM_TENSOR_LOOPTRANS_HALT_FC1_B,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
++    {LLM_TENSOR_LOOPTRANS_HALT_FC2_W,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOPTRANS_HALT_FC2_B,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
++    {LLM_TENSOR_LOOPTRANS_HALT_PASS_BIAS,   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+     {LLM_TENSOR_STREAM_EMBD,                {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_ADD}},
+     {LLM_TENSOR_DEPTH_MEM_STATE_WRITE,      {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DEPTH_MEM_META_WRITE,       {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index d68dd0c..7faf8ad 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -313,6 +313,7 @@ enum llm_kv {
+     LLM_KV_LOOPTRANS_ALPHA0,
+     LLM_KV_LOOPTRANS_GATES,
+     LLM_KV_LOOPTRANS_DEPTH,
++    LLM_KV_LOOPTRANS_HALT_HIDDEN,
+     LLM_KV_METIS_PASS_COUNT,
+     LLM_KV_METIS_MEMORY_LENGTH,
+     LLM_KV_METIS_ROUTE_LENGTH,
+@@ -652,6 +653,14 @@ enum llm_tensor {
+     LLM_TENSOR_LOOP_FFN_CTRL_FORGET,
+     LLM_TENSOR_LOOPTRANS_ITER_EMBED,
+     LLM_TENSOR_LOOPTRANS_LOOP_GATE,
++    LLM_TENSOR_LOOPTRANS_HALT_NORM_H,
++    LLM_TENSOR_LOOPTRANS_HALT_NORM_D,
++    LLM_TENSOR_LOOPTRANS_HALT_FC1_W,
++    LLM_TENSOR_LOOPTRANS_HALT_FC1_PASS,
++    LLM_TENSOR_LOOPTRANS_HALT_FC1_B,
++    LLM_TENSOR_LOOPTRANS_HALT_FC2_W,
++    LLM_TENSOR_LOOPTRANS_HALT_FC2_B,
++    LLM_TENSOR_LOOPTRANS_HALT_PASS_BIAS,
+     LLM_TENSOR_STREAM_EMBD,
+     LLM_TENSOR_DEPTH_MEM_STATE_WRITE,
+     LLM_TENSOR_DEPTH_MEM_META_WRITE,
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index b13a81a..fd5a073 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -290,6 +290,20 @@ bool llama_batch_allocr::init(
+             attn_scope.resize(n_tok, 0);
+             attn_scope[i] = tok.attn_scope;
+         }
++        if (tok.lt_dynamic != 0) {
++            lt_dynamic.resize(n_tok, 0);
++            lt_dynamic[i] = tok.lt_dynamic;
++        }
++        bool any_depth = false;
++        for (int b = 0; b < 4; ++b) {
++            any_depth = any_depth || tok.lt_depth[b] != 0;
++        }
++        if (any_depth) {
++            lt_depth.resize((size_t) 4 * n_tok, 0);
++            for (int b = 0; b < 4; ++b) {
++                lt_depth[(size_t) b * n_tok + i] = tok.lt_depth[b];
++            }
++        }
+     }
+ 
+     // a span is one run of entries in one sequence
+@@ -408,6 +422,8 @@ bool llama_batch_allocr::init(
+             /*.span         =*/ span.empty() ? nullptr : span.data(),
+             /*.span_type    =*/ span_type.empty() ? nullptr : span_type.data(),
+             /*.attn_scope   =*/ attn_scope.empty() ? nullptr : attn_scope.data(),
++            /*.lt_dynamic   =*/ lt_dynamic.empty() ? nullptr : lt_dynamic.data(),
++            /*.lt_depth     =*/ lt_depth.empty() ? nullptr : lt_depth.data(),
+             /*.data         =*/ {},
+         };
+ 
+@@ -636,6 +652,8 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t
+         /*.span         =*/ nullptr,
+         /*.span_type    =*/ nullptr,
+         /*.attn_scope   =*/ nullptr,
++        /*.lt_dynamic   =*/ nullptr,
++        /*.lt_depth     =*/ nullptr,
+         /*.data         =*/ std::move(udata),
+     };
+ 
+@@ -955,6 +973,8 @@ void llama_batch_allocr::clear() {
+     n_spans = 0;
+     span_type   .clear();
+     attn_scope  .clear();
++    lt_dynamic  .clear();
++    lt_depth    .clear();
+ 
+     for (auto & cur : seq_pos) {
+         cur.clear();
+@@ -1013,6 +1033,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+     udata->span      .resize(span.empty() ? 0 : n_tokens);
+     udata->span_type .resize(span.empty() ? 0 : n_tokens);
+     udata->attn_scope.resize(attn_scope.empty() ? 0 : n_tokens);
++    udata->lt_dynamic.resize(lt_dynamic.empty() ? 0 : n_tokens);
++    udata->lt_depth.resize(lt_depth.empty() ? 0 : (size_t) 4 * n_tokens);
+ 
+     udata->batch_idxs = idxs;
+     udata->seq_id_data.reserve(n_tokens);
+@@ -1058,6 +1080,14 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+         if (!attn_scope.empty()) {
+             udata->attn_scope[i] = attn_scope[idxs[i]];
+         }
++        if (!lt_dynamic.empty()) {
++            udata->lt_dynamic[i] = lt_dynamic[idxs[i]];
++        }
++        if (!lt_depth.empty()) {
++            for (int b = 0; b < 4; ++b) {
++                udata->lt_depth[(size_t) b * n_tokens + i] = lt_depth[(size_t) b * batch.n_tokens + idxs[i]];
++            }
++        }
+ 
+         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
+             const llama_seq_id seq_id = batch.seq_id[idxs[i]][s];
+@@ -1106,6 +1136,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+         /*.span         =*/ udata->span.empty() ? nullptr : udata->span.data(),
+         /*.span_type    =*/ udata->span_type.empty() ? nullptr : udata->span_type.data(),
+         /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
++        /*.lt_dynamic   =*/ udata->lt_dynamic.empty() ? nullptr : udata->lt_dynamic.data(),
++        /*.lt_depth     =*/ udata->lt_depth.empty() ? nullptr : udata->lt_depth.data(),
+         /*.data         =*/ std::move(udata),
+     };
+ 
+@@ -1527,6 +1559,25 @@ bool llama_batch_ext::set_attn_scope(int32_t idx, int32_t scope) {
+     return true;
+ }
+ 
++bool llama_batch_ext::set_looptrans_dynamic(int32_t idx, bool dynamic) {
++    if (idx < 0 || idx >= (int32_t) tokens.size()) {
++        return false;
++    }
++    tokens[idx].lt_dynamic = dynamic ? 1 : 0;
++    return true;
++}
++
++bool llama_batch_ext::set_looptrans_depth(int32_t idx, int32_t block, int32_t depth) {
++    if (idx < 0 || idx >= (int32_t) tokens.size()) {
++        return false;
++    }
++    if (block < 0 || block >= 4 || depth < 0 || depth > 127) {
++        return false;
++    }
++    tokens[idx].lt_depth[block] = (int8_t) depth;
++    return true;
++}
++
+ // llama_batch_ext C API
+ 
+ llama_batch_ext * llama_batch_ext_init(llama_context * ctx) {
+@@ -1618,6 +1669,14 @@ bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_
+     return batch->set_attn_scope(idx, scope);
+ }
+ 
++bool llama_batch_ext_set_looptrans_dynamic(llama_batch_ext * batch, int32_t idx, bool dynamic) {
++    return batch->set_looptrans_dynamic(idx, dynamic);
++}
++
++bool llama_batch_ext_set_looptrans_depth(llama_batch_ext * batch, int32_t idx, int32_t block, int32_t depth) {
++    return batch->set_looptrans_depth(idx, block, depth);
++}
++
+ // llama_batch_compat
+ 
+ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_inp, size_t n_embd_row) {
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index f46bb65..3d5f6a5 100644
+--- a/src/llama-batch.h
++++ b/src/llama-batch.h
+@@ -63,6 +63,8 @@ struct llama_ubatch {
+     int32_t      *  span;       // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_pool_span()
+     int32_t      *  span_type;  // [n_tokens], NULL if no entry has a span
+     int32_t      *  attn_scope; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_scope()
++    int8_t       *  lt_dynamic; // [n_tokens], NULL if no entry is marked dynamic, see llama_batch_ext_set_looptrans_dynamic()
++    int8_t       *  lt_depth;   // [4*n_tokens] block-major, NULL if no entry has one, see llama_batch_ext_set_looptrans_depth()
+ 
+     struct data_t {
+         std::vector<llama_token>    token;
+@@ -81,6 +83,8 @@ struct llama_ubatch {
+         std::vector<int32_t>        span;
+         std::vector<int32_t>        span_type;
+         std::vector<int32_t>        attn_scope;
++        std::vector<int8_t>         lt_dynamic;
++        std::vector<int8_t>         lt_depth;
+ 
+         std::vector<llama_seq_id> seq_id_data;
+     };
+@@ -137,6 +141,8 @@ struct llama_batch_ext {
+         bool         output = false; // TODO: have dedicated output flags
+         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
+         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
++        int8_t       lt_dynamic = 0; // see llama_batch_ext_set_looptrans_dynamic()
++        std::array<int8_t, 4> lt_depth = {0, 0, 0, 0}; // see llama_batch_ext_set_looptrans_depth()
+         std::unordered_set<llama_seq_id> seq_ids;
+         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
+     };
+@@ -174,6 +180,8 @@ struct llama_batch_ext {
+     bool set_span(int32_t idx, int32_t span);
+     bool set_span_type(int32_t span, int32_t type);
+     bool set_attn_scope(int32_t idx, int32_t scope);
++    bool set_looptrans_dynamic(int32_t idx, bool dynamic);
++    bool set_looptrans_depth(int32_t idx, int32_t block, int32_t depth);
+ };
+ 
+ // a helper for sanitizing, fulfilling and splitting a batch
+@@ -266,6 +274,8 @@ private:
+     uint32_t                    n_spans = 0;
+     std::vector<int32_t>        span_type;  // empty if no entry has a span
+     std::vector<int32_t>        attn_scope; // empty if no entry has one
++    std::vector<int8_t>         lt_dynamic; // empty if no entry is marked dynamic
++    std::vector<int8_t>         lt_depth;   // [4*n_tokens] block-major, empty if no entry has one
+ 
+     using pos_set_t = std::set<llama_pos>;
+     using seq_cpl_t = std::vector<bool>;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index bed8b22..4d356f2 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1752,6 +1752,27 @@ void llama_context::set_causal_attn(bool value) {
+     cparams.causal_attn = value;
+ }
+ 
++void llama_context::set_looptrans_params(const llama_looptrans_params & params) {
++    if (model.arch != LLM_ARCH_LOOPTRANS) {
++        return;
++    }
++    const int mode = (int) params.mode;
++    if (mode < LLAMA_LOOPTRANS_MODE_CANONICAL || mode > LLAMA_LOOPTRANS_MODE_COMMITTED) {
++        LLAMA_LOG_WARN("%s: ignoring invalid looptrans mode %d\n", __func__, mode);
++        return;
++    }
++    cparams.looptrans_mode = mode;
++    if (std::isfinite(params.halt_threshold)) {
++        cparams.looptrans_halt_threshold = params.halt_threshold;
++    }
++    if (std::isfinite(params.st_mix_eps)) {
++        cparams.looptrans_st_mix_eps = params.st_mix_eps;
++    }
++    for (int b = 0; b < 4; ++b) {
++        cparams.looptrans_fixed_depths[b] = std::max(0, std::min(127, params.fixed_depths[b]));
++    }
++}
++
+ bool llama_context::get_causal_attn() const {
+     return cparams.causal_attn;
+ }
+@@ -4778,6 +4799,25 @@ void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
+     ctx->set_causal_attn(causal_attn);
+ }
+ 
++struct llama_looptrans_params llama_looptrans_default_params(void) {
++    struct llama_looptrans_params params = {};
++    params.mode            = LLAMA_LOOPTRANS_MODE_HARD_GREEDY;
++    params.halt_threshold  = 0.5f;
++    params.st_mix_eps      = 0.05f;
++    params.fixed_depths[0] = 0;
++    params.fixed_depths[1] = 0;
++    params.fixed_depths[2] = 0;
++    params.fixed_depths[3] = 0;
++    return params;
++}
++
++void llama_looptrans_set_params(llama_context * ctx, const struct llama_looptrans_params * params) {
++    if (!ctx || !params) {
++        return;
++    }
++    ctx->set_looptrans_params(*params);
++}
++
+ bool llama_get_causal_attn(const llama_context * ctx) {
+     return ctx->get_causal_attn();
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index b036d46..3ce3c13 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -111,6 +111,8 @@ struct llama_context {
+ 
+     bool get_causal_attn() const;
+ 
++    void set_looptrans_params(const llama_looptrans_params & params);
++
+     void attach_threadpool(
+             ggml_threadpool_t threadpool,
+             ggml_threadpool_t threadpool_batch);
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 096c3d8..4587e0a 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -76,4 +76,10 @@ struct llama_cparams {
+ 
+     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
+     llama_context * ctx_state_src;
++
++    // looptrans runtime controls (see llama_looptrans_set_params)
++    int32_t looptrans_mode = 3; // LLAMA_LOOPTRANS_MODE_HARD_GREEDY
++    float   looptrans_halt_threshold = 0.5f;
++    float   looptrans_st_mix_eps = 0.05f;
++    int32_t looptrans_fixed_depths[4] = { 0, 0, 0, 0 };
+ };
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index d9cd4f9..d7aa893 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -157,6 +157,37 @@ LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
+ // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
+ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
+ 
++//
++// LoopTransV2 (looptrans architecture) runtime controls
++//
++
++enum llama_looptrans_mode {
++    LLAMA_LOOPTRANS_MODE_CANONICAL   = 0, // prefill-locked canonical schedule only (ignore per-token dynamic flags)
++    LLAMA_LOOPTRANS_MODE_SOFT        = 1, // stick-breaking mixture over all passes (decode tokens)
++    LLAMA_LOOPTRANS_MODE_SOFT_ST     = 2, // straight-through hard choice mixed with the soft weights
++    LLAMA_LOOPTRANS_MODE_HARD_GREEDY = 3, // causal greedy halting with shadow-skip
++    LLAMA_LOOPTRANS_MODE_COMMITTED   = 4, // per-token depths (batch setter or fixed_depths) with shadow-skip
++};
++
++struct llama_looptrans_params {
++    enum llama_looptrans_mode mode;
++    float halt_threshold;    // hard halting threshold (default 0.5)
++    float st_mix_eps;        // soft_st mix of the soft weights (default 0.05)
++    int32_t fixed_depths[4]; // per-loop-block fallback depth for mode COMMITTED (0 = use per-token/canonical)
++};
++
++// default runtime parameters (mode = HARD_GREEDY, threshold = 0.5, st_mix_eps = 0.05, fixed depths = canonical)
++LLAMA_API struct llama_looptrans_params llama_looptrans_default_params(void);
++
++// set the LoopTransV2 runtime parameters on a context (no-op for non-looptrans architectures)
++LLAMA_API void llama_looptrans_set_params(struct llama_context * ctx, const struct llama_looptrans_params * params);
++
++// per-token overrides for looptrans graphs:
++// dynamic=true marks the token as dynamic/decode; other tokens stay prompt-locked at canonical depths
++LLAMA_API bool llama_batch_ext_set_looptrans_dynamic(struct llama_batch_ext * batch, int32_t idx, bool dynamic);
++// per-token depth for loop block (0-based index in the loop schedule; 0 = fallback/canonical)
++LLAMA_API bool llama_batch_ext_set_looptrans_depth(struct llama_batch_ext * batch, int32_t idx, int32_t block, int32_t depth);
++
+ // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
+ LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index ce37687..56e7cf7 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -951,6 +951,9 @@ struct llm_graph_params {
+             ) &&
+             (!ubatch.embd_state == !other.ubatch.embd_state) &&
+             (!ubatch.embd_row   == !other.ubatch.embd_row);
++        can_reuse_ubatch = can_reuse_ubatch &&
++            ((ubatch.lt_dynamic == nullptr) == (other.ubatch.lt_dynamic == nullptr)) &&
++            ((ubatch.lt_depth   == nullptr) == (other.ubatch.lt_depth   == nullptr));
+ 
+         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
+         //   the reason is because the set of attention streams would be different for different sequences
+@@ -1002,6 +1005,13 @@ struct llm_graph_params {
+             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
+             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+             cparams.causal_attn             == other.cparams.causal_attn             &&
++            cparams.looptrans_mode             == other.cparams.looptrans_mode             &&
++            cparams.looptrans_halt_threshold   == other.cparams.looptrans_halt_threshold   &&
++            cparams.looptrans_st_mix_eps       == other.cparams.looptrans_st_mix_eps       &&
++            cparams.looptrans_fixed_depths[0]  == other.cparams.looptrans_fixed_depths[0]  &&
++            cparams.looptrans_fixed_depths[1]  == other.cparams.looptrans_fixed_depths[1]  &&
++            cparams.looptrans_fixed_depths[2]  == other.cparams.looptrans_fixed_depths[2]  &&
++            cparams.looptrans_fixed_depths[3]  == other.cparams.looptrans_fixed_depths[3]  &&
+             layer_inp_dev == other.layer_inp_dev &&
+             layer_inp_src == other.layer_inp_src &&
+             h_nextn_dev   == other.h_nextn_dev   &&
+diff --git a/src/llama-kv-cache-dsv4.cpp b/src/llama-kv-cache-dsv4.cpp
+index 93ff4cf..9802c00 100644
+--- a/src/llama-kv-cache-dsv4.cpp
++++ b/src/llama-kv-cache-dsv4.cpp
+@@ -171,6 +171,8 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
+         /*.span         =*/ nullptr,
+         /*.span_type    =*/ nullptr,
+         /*.attn_scope   =*/ nullptr,
++        /*.lt_dynamic   =*/ nullptr,
++        /*.lt_depth     =*/ nullptr,
+         /*.data         =*/ data,
+     };
+ 
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index 76f1b67..63e4537 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -344,6 +344,7 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
+     if (arch == LLM_ARCH_LOOPTRANS) {
+         quantize &= name.find("loop_iter_embed") == std::string::npos;
+         quantize &= name.find("loop_gate")       == std::string::npos;
++        quantize &= name.find("halt_")           == std::string::npos;
+     }
+ 
+     // zaya1: the top-1 router and the grouped conv kernels stay F32
+diff --git a/src/models/looptrans.cpp b/src/models/looptrans.cpp
+index 3f94351..0d79741 100644
+--- a/src/models/looptrans.cpp
++++ b/src/models/looptrans.cpp
+@@ -1,5 +1,79 @@
+ #include "models.h"
+ #include "llama-memory-recurrent.h"
++#include "llama-ext.h"
++#include <cmath>
++
++namespace {
++
++// select rows: mask == 0 -> a, mask == 1 -> b; mask is a [n_tokens] vector in ubatch order
++ggml_tensor * lt_select_2d(ggml_context * ctx0, ggml_tensor * a, ggml_tensor * b, ggml_tensor * mask, int64_t n_tokens) {
++    ggml_tensor * m = ggml_reshape_2d(ctx0, mask, 1, n_tokens);
++    ggml_tensor * one_m = ggml_scale_bias(ctx0, m, -1.0f, 1.0f);
++    return ggml_add(ctx0, ggml_mul(ctx0, a, one_m), ggml_mul(ctx0, b, m));
++}
++
++ggml_tensor * lt_select_3d(ggml_context * ctx0, ggml_tensor * a, ggml_tensor * b, ggml_tensor * mask, int64_t n_seq_tokens, int64_t n_seqs) {
++    ggml_tensor * m = ggml_reshape_3d(ctx0, mask, 1, n_seq_tokens, n_seqs);
++    ggml_tensor * one_m = ggml_scale_bias(ctx0, m, -1.0f, 1.0f);
++    return ggml_add(ctx0, ggml_mul(ctx0, a, one_m), ggml_mul(ctx0, b, m));
++}
++
++ggml_tensor * lt_select_beta(ggml_context * ctx0, ggml_tensor * a, ggml_tensor * b, ggml_tensor * mask, int64_t n_seq_tokens, int64_t n_seqs) {
++    ggml_tensor * m = ggml_reshape_4d(ctx0, mask, 1, 1, n_seq_tokens, n_seqs);
++    ggml_tensor * one_m = ggml_scale_bias(ctx0, m, -1.0f, 1.0f);
++    return ggml_add(ctx0, ggml_mul(ctx0, a, one_m), ggml_mul(ctx0, b, m));
++}
++
++class llm_graph_input_looptrans : public llm_graph_input_i {
++public:
++    explicit llm_graph_input_looptrans(const llama_cparams & cparams) : cparams(cparams) {}
++
++    void set_input(const llama_ubatch * ubatch) override {
++        GGML_ASSERT(lt_dynamic != nullptr);
++
++        const int64_t n_tokens = ubatch->n_tokens;
++        std::vector<float> dyn((size_t) n_tokens, 0.0f);
++        std::vector<float> depth(lt_depth != nullptr ? (size_t) 4 * n_tokens : 0, 0.0f);
++
++        for (int64_t i = 0; i < n_tokens; ++i) {
++            dyn[(size_t) i] = (ubatch->lt_dynamic && ubatch->lt_dynamic[i]) ? 1.0f : 0.0f;
++            if (lt_depth != nullptr) {
++                for (int b = 0; b < 4; ++b) {
++                    int32_t v = ubatch->lt_depth ? ubatch->lt_depth[(size_t) b * n_tokens + i] : 0;
++                    if (v == 0) {
++                        v = cparams.looptrans_fixed_depths[b];
++                    }
++                    depth[(size_t) b * n_tokens + i] = (float) v;
++                }
++            }
++        }
++
++        ggml_backend_tensor_set(lt_dynamic, dyn.data(), 0, dyn.size() * sizeof(float));
++        if (lt_depth != nullptr) {
++            ggml_backend_tensor_set(lt_depth, depth.data(), 0, depth.size() * sizeof(float));
++        }
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        if (lt_dynamic == nullptr || params.ubatch.lt_dynamic == nullptr) {
++            return false;
++        }
++        if (lt_dynamic->ne[0] != (int64_t) params.ubatch.n_tokens) {
++            return false;
++        }
++        if (lt_depth != nullptr && lt_depth->ne[0] != (int64_t) params.ubatch.n_tokens) {
++            return false;
++        }
++        return true;
++    }
++
++    ggml_tensor * lt_dynamic = nullptr; // F32 [n_tokens]
++    ggml_tensor * lt_depth   = nullptr; // F32 [n_tokens, 4], block-major
++
++    const llama_cparams cparams;
++};
++
++} // namespace
+ 
+ //
+ // llama_model_looptrans
+@@ -38,6 +112,9 @@ void llama_model_looptrans::load_arch_hparams(llama_model_loader & ml) {
+     if (starts.empty() || starts.size() != lens.size() || starts.size() != canon.size() || starts.size() != maxp.size()) {
+         throw std::runtime_error("looptrans: malformed loop schedule arrays");
+     }
++    if (starts.size() > 4) {
++        throw std::runtime_error(format("looptrans: too many loop blocks (%zu), max 4", starts.size()));
++    }
+ 
+     float alpha0 = 1.0f;
+     ml.get_key(LLM_KV_LOOPTRANS_ALPHA0, alpha0, false);
+@@ -71,6 +148,9 @@ void llama_model_looptrans::load_arch_hparams(llama_model_loader & ml) {
+         if (b > 0 && blk.start < loop_blocks.back().start + loop_blocks.back().len) {
+             throw std::runtime_error("looptrans: overlapping loop blocks");
+         }
++        if (blk.start + blk.len >= n_layer_phys) {
++            throw std::runtime_error("looptrans: the last physical layer must not be inside a loop block");
++        }
+         for (uint32_t j = 0; j < blk.len; ++j) {
+             if (!phys_is_recr[blk.start + j]) {
+                 throw std::runtime_error(format("looptrans: loop block layer %u is not a recurrent layer", blk.start + j));
+@@ -213,6 +293,8 @@ void llama_model_looptrans::load_arch_tensors(llama_model_loader & ml) {
+     }
+ 
+     // optional LoopTransV2 dynamic tensors (iter_embed / block_loop_gates)
++    uint32_t halt_hidden_kv = 0;
++    const bool has_halt_hidden_kv = ml.get_key(LLM_KV_LOOPTRANS_HALT_HIDDEN, halt_hidden_kv, false);
+     for (auto & blk : loop_blocks) {
+         const int il = (int) blk.start;
+         auto & layer = layers[il];
+@@ -220,6 +302,35 @@ void llama_model_looptrans::load_arch_tensors(llama_model_loader & ml) {
+         layer.loop_gate       = create_tensor(tn(LLM_TENSOR_LOOPTRANS_LOOP_GATE,  il), { (int64_t) blk.max_passes }, TENSOR_NOT_REQUIRED);
+         blk.iter_embed = layer.loop_iter_embed;
+         blk.loop_gate  = layer.loop_gate;
++
++        const int64_t n_halt = (int64_t) halt_hidden_kv;
++        auto * h_norm_h = create_tensor(tn(LLM_TENSOR_LOOPTRANS_HALT_NORM_H, il), { n_embd }, TENSOR_NOT_REQUIRED);
++        auto * h_norm_d = create_tensor(tn(LLM_TENSOR_LOOPTRANS_HALT_NORM_D, il), { n_embd }, TENSOR_NOT_REQUIRED);
++        auto * h_fc1_w  = n_halt > 0 ? create_tensor(tn(LLM_TENSOR_LOOPTRANS_HALT_FC1_W, il), { 2 * n_embd + 1, n_halt }, TENSOR_NOT_REQUIRED) : nullptr;
++        auto * h_fc1_p  = n_halt > 0 ? create_tensor(tn(LLM_TENSOR_LOOPTRANS_HALT_FC1_PASS, il), { n_halt, (int64_t) blk.max_passes }, TENSOR_NOT_REQUIRED) : nullptr;
++        auto * h_fc1_b  = n_halt > 0 ? create_tensor(tn(LLM_TENSOR_LOOPTRANS_HALT_FC1_B, il), { n_halt }, TENSOR_NOT_REQUIRED) : nullptr;
++        auto * h_fc2_w  = n_halt > 0 ? create_tensor(tn(LLM_TENSOR_LOOPTRANS_HALT_FC2_W, il), { n_halt, 1 }, TENSOR_NOT_REQUIRED) : nullptr;
++        auto * h_fc2_b  = n_halt > 0 ? create_tensor(tn(LLM_TENSOR_LOOPTRANS_HALT_FC2_B, il), { 1 }, TENSOR_NOT_REQUIRED) : nullptr;
++        auto * h_pbias  = blk.max_passes > 1 ? create_tensor(tn(LLM_TENSOR_LOOPTRANS_HALT_PASS_BIAS, il), { (int64_t) (blk.max_passes - 1) }, TENSOR_NOT_REQUIRED) : nullptr;
++        bool any_dec = h_norm_h || h_norm_d || h_fc1_w || h_fc1_p || h_fc1_b || h_fc2_w || h_fc2_b || h_pbias;
++        if (any_dec) {
++            if (!has_halt_hidden_kv || n_halt <= 0) {
++                throw std::runtime_error("looptrans: halting_deciders tensors present but halt_hidden key is missing");
++            }
++            if (!h_norm_h || !h_norm_d || !h_fc1_w || !h_fc1_p || !h_fc1_b || !h_fc2_w || !h_fc2_b || (blk.max_passes > 1 && !h_pbias)) {
++                throw std::runtime_error(format("looptrans: block %u has an incomplete halting_decider tensor set", blk.start));
++            }
++            blk.has_decider = true;
++            blk.halt_hidden = n_halt;
++            blk.halt_norm_h   = h_norm_h;
++            blk.halt_norm_d   = h_norm_d;
++            blk.halt_fc1_w    = h_fc1_w;
++            blk.halt_fc1_pass = h_fc1_p;
++            blk.halt_fc1_b    = h_fc1_b;
++            blk.halt_fc2_w    = h_fc2_w;
++            blk.halt_fc2_b    = h_fc2_b;
++            blk.halt_pass_bias = h_pbias;
++        }
+     }
+ 
+     // share physical weights across logical slots; each slot keeps its own KV / GDN state
+@@ -255,20 +366,79 @@ llama_model_looptrans::graph::graph(const llm_graph_params & params) :
+     ggml_tensor * inp_pos     = build_inp_pos();
+     ggml_tensor * inp_out_ids = build_inp_out_ids();
+ 
++    // LoopTransV2 Plan-A dynamic loop setup
++    const int lt_mode = cparams.looptrans_mode;
++    bool any_lt_dynamic = false;
++    if (lt_mode != LLAMA_LOOPTRANS_MODE_CANONICAL && ubatch.lt_dynamic != nullptr) {
++        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++            if (ubatch.lt_dynamic[i]) {
++                any_lt_dynamic = true;
++                break;
++            }
++        }
++    }
++    const bool lt_need_deciders =
++        lt_mode == LLAMA_LOOPTRANS_MODE_SOFT ||
++        lt_mode == LLAMA_LOOPTRANS_MODE_SOFT_ST ||
++        lt_mode == LLAMA_LOOPTRANS_MODE_HARD_GREEDY;
++    bool lt_deciders_ok = true;
++    if (lt_need_deciders) {
++        for (const auto & b : lt.loop_blocks) {
++            if (!b.has_decider) {
++                lt_deciders_ok = false;
++                break;
++            }
++        }
++    }
++    const bool lt_dynamic_active = any_lt_dynamic && (!lt_need_deciders || lt_deciders_ok);
++    if (any_lt_dynamic && !lt_deciders_ok && lt_need_deciders) {
++        static bool warned_no_deciders = false;
++        if (!warned_no_deciders) {
++            warned_no_deciders = true;
++            LLAMA_LOG_WARN("%s: looptrans dynamic tokens ignored: model has no halting_deciders\n", __func__);
++        }
++    }
++
++    ggml_tensor * lt_dynamic = nullptr;
++    ggml_tensor * lt_depth   = nullptr;
++    if (lt_dynamic_active) {
++        auto lt_inp = std::make_unique<llm_graph_input_looptrans>(cparams);
++        lt_inp->lt_dynamic = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_tokens);
++        ggml_set_input(lt_inp->lt_dynamic);
++        ggml_set_name(lt_inp->lt_dynamic, "lt_dynamic");
++        lt_dynamic = lt_inp->lt_dynamic;
++        if (lt_mode == LLAMA_LOOPTRANS_MODE_COMMITTED) {
++            lt_inp->lt_depth = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_tokens, 4);
++            ggml_set_input(lt_inp->lt_depth);
++            ggml_set_name(lt_inp->lt_depth, "lt_depth");
++            lt_depth = lt_inp->lt_depth;
++        }
++        res->add_input(std::move(lt_inp));
++    }
++
+     const int n_slots = (int) lt.slot_to_phys.size();
+     uint32_t pl = 0;
+     uint32_t slot = 0;
+ 
+     while (pl < lt.n_layer_phys) {
+         const llama_looptrans_block * blk = nullptr;
+-        for (const auto & b : lt.loop_blocks) {
+-            if (b.start == pl) {
+-                blk = &b;
++        uint32_t blk_idx = 0;
++        for (size_t k = 0; k < lt.loop_blocks.size(); ++k) {
++            if (lt.loop_blocks[k].start == pl) {
++                blk = &lt.loop_blocks[k];
++                blk_idx = (uint32_t) k;
+                 break;
+             }
+         }
+ 
+         if (blk != nullptr) {
++            if (lt_dynamic_active) {
++                GGML_ASSERT((uint32_t) slot == blk->slot_base);
++                inpL = build_loop_block_dynamic(inp_recr, inpL, *blk, lt_dynamic, lt_depth, blk_idx);
++                slot = blk->slot_base + blk->max_passes * blk->len;
++                pl += blk->len;
++                continue;
++            }
+             std::vector<gdn_saved> saved(blk->len);
+             for (uint32_t r = 0; r < blk->max_passes; ++r) {
+                 const bool shadow = r >= blk->canon;
+@@ -669,4 +839,303 @@ void llama_model_looptrans::graph::build_gdn_shadow(
+     ggml_tensor * out = build_gdn_proj_recurrence(inp, il, saved.qkv, saved.beta, saved.alpha, nullptr, false);
+     GGML_UNUSED(out);
+ }
++ggml_tensor * llama_model_looptrans::graph::build_halt_hazard(
++        const llama_looptrans_block & blk,
++        ggml_tensor * h_cand,
++        ggml_tensor * h_prev,
++        uint32_t pass_idx) {
++    GGML_ASSERT(blk.has_decider);
++    GGML_ASSERT(h_cand != nullptr && h_prev != nullptr);
++    GGML_ASSERT(h_cand->type == GGML_TYPE_F32);
++    GGML_ASSERT(h_prev->type == GGML_TYPE_F32);
++
++    const int64_t d_model = hparams.n_embd;
++    const int64_t n_tok   = h_cand->ne[1];
++    GGML_ASSERT(h_cand->ne[0] == d_model && h_prev->ne[0] == d_model && h_prev->ne[1] == n_tok);
++
++    // u = x * rsqrt(mean(x^2) + 1e-6) * norm_w
++    auto rms_unit = [&](ggml_tensor * x) -> ggml_tensor * {
++        ggml_tensor * sq   = ggml_sqr(ctx0, x);
++        ggml_tensor * mean = ggml_sum_rows(ctx0, sq); // [1, n_tok]
++        ggml_tensor * vars = ggml_scale_bias(ctx0, mean, 1.0f / (float) d_model, 1e-6f);
++        ggml_tensor * den  = ggml_sqrt(ctx0, vars);
++        return ggml_div(ctx0, x, den);
++    };
++
++    ggml_tensor * u_h = ggml_mul(ctx0, rms_unit(h_cand), blk.halt_norm_h);
++    ggml_tensor * df  = ggml_sub(ctx0, h_cand, h_prev);
++    ggml_tensor * u_d = ggml_mul(ctx0, rms_unit(df), blk.halt_norm_d);
++
++    // motion = ||df|| / (||h_prev|| + 1e-6)
++    ggml_tensor * ndf = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, df)));
++    ggml_tensor * npf = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, h_prev)));
++    ggml_tensor * motion = ggml_div(ctx0, ndf, ggml_scale_bias(ctx0, npf, 1.0f, 1e-6f));
++
++    // x = [u_h, u_d, motion]  (the pass one-hot columns are split off into halt_fc1_pass)
++    ggml_tensor * x = ggml_concat(ctx0, ggml_concat(ctx0, u_h, u_d, 0), motion, 0);
++
++    ggml_tensor * fc1 = ggml_mul_mat(ctx0, blk.halt_fc1_w, x); // [H, n_tok]
++    fc1 = ggml_add(ctx0, fc1, blk.halt_fc1_b);
++    ggml_tensor * pc = ggml_view_2d(
++            ctx0, blk.halt_fc1_pass,
++            blk.halt_hidden, 1,
++            blk.halt_fc1_pass->nb[1],
++            (size_t) pass_idx * blk.halt_fc1_pass->nb[1]);
++    fc1 = ggml_add(ctx0, fc1, pc);
++    cb(fc1, "loop_halt_fc1", (int) blk.start);
++
++    ggml_tensor * h1 = ggml_silu(ctx0, fc1);
++    ggml_tensor * logit = ggml_mul_mat(ctx0, blk.halt_fc2_w, h1); // [1, n_tok]
++    logit = ggml_add(ctx0, logit, blk.halt_fc2_b);
++    if (blk.halt_pass_bias != nullptr) {
++        ggml_tensor * pb = ggml_view_1d(ctx0, blk.halt_pass_bias, 1, (size_t) pass_idx * blk.halt_pass_bias->nb[0]);
++        logit = ggml_add(ctx0, logit, pb);
++    }
++    logit = ggml_reshape_1d(ctx0, logit, n_tok);
++    ggml_tensor * haz = ggml_sigmoid(ctx0, logit);
++    haz = ggml_clamp(ctx0, haz, 1e-6f, 1.0f - 1e-6f);
++    cb(haz, "loop_halt_hazard", (int) blk.start);
++    return haz;
++}
++
++ggml_tensor * llama_model_looptrans::graph::build_loop_block_dynamic(
++        llm_graph_input_rs * inp_recr,
++        ggml_tensor * inpL,
++        const llama_looptrans_block & blk,
++        ggml_tensor * lt_dynamic,
++        ggml_tensor * lt_depth,
++        uint32_t block_idx) {
++    GGML_ASSERT(lt_dynamic != nullptr);
++    GGML_ASSERT(lt_dynamic->type == GGML_TYPE_F32 && lt_dynamic->ne[0] == (int64_t) ubatch.n_tokens);
++    GGML_ASSERT(ubatch.equal_seqs());
++    GGML_ASSERT(ubatch.n_tokens == ubatch.n_seq_tokens * ubatch.n_seqs);
++
++    const int lt_mode = cparams.looptrans_mode;
++    const int64_t n_tok        = ubatch.n_tokens;
++    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
++    const int64_t n_seqs       = ubatch.n_seqs;
++    const int64_t d_model      = hparams.n_embd;
++    const uint32_t R           = blk.max_passes;
++    const uint32_t canon       = blk.canon;
++
++    ggml_tensor * one_minus_dyn = ggml_scale_bias(ctx0, lt_dynamic, -1.0f, 1.0f); // 1 - dyn
++    ggml_tensor * zero_mask     = ggml_scale_bias(ctx0, lt_dynamic,  0.0f, 0.0f); // all zeros [n_tok]
++
++    // committed target depths per token
++    ggml_tensor * target = nullptr;
++    if (lt_mode == LLAMA_LOOPTRANS_MODE_COMMITTED) {
++        GGML_ASSERT(lt_depth != nullptr);
++        GGML_ASSERT(block_idx < 4);
++        ggml_tensor * d_in = ggml_view_1d(ctx0, lt_depth, n_tok, (size_t) block_idx * lt_depth->nb[1]);
++        ggml_tensor * has  = ggml_step(ctx0, d_in); // 1 if d > 0
++        ggml_tensor * miss = ggml_scale_bias(ctx0, has, -1.0f, 1.0f);
++        target = ggml_add(ctx0, d_in, ggml_scale_bias(ctx0, miss, (float) canon, 0.0f));
++    }
++
++    std::vector<gdn_saved> saved(blk.len);
++    std::vector<ggml_tensor *> h_passes;
++    std::vector<ggml_tensor *> hazards;
++    h_passes.reserve(R);
++    hazards.reserve(R > 0 ? R - 1 : 0);
++
++    ggml_tensor * halted = nullptr;
++    ggml_tensor * rem_s  = nullptr;
++    ggml_tensor * cum_s  = nullptr;
++    ggml_tensor * cur_hidden = inpL;
++
++    auto run_pass = [&](uint32_t r, ggml_tensor * h_base_in, ggml_tensor * shadow) -> ggml_tensor * {
++        ggml_tensor * h_in = h_base_in;
++        if (blk.iter_embed != nullptr) {
++            ggml_tensor * ie = ggml_view_1d(ctx0, blk.iter_embed, d_model, (size_t) r * blk.iter_embed->nb[1]);
++            ggml_tensor * h_shifted = ggml_add(ctx0, h_base_in, ie); // [D, n]
++            h_in = lt_select_2d(ctx0, h_shifted, h_base_in, shadow, n_tok);
++            cb(h_in, "loop_iter_embed", (int) blk.start);
++        }
++
++        ggml_tensor * cur = h_in;
++        for (uint32_t j = 0; j < blk.len; ++j) {
++            const int il = (int) (blk.slot_base + r * blk.len + j);
++            res->t_layer_inp[il] = cur;
++
++            ggml_tensor * layer_in = cur;
++            ggml_tensor * normed = build_norm(cur, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
++            cb(normed, "attn_norm", il);
++
++            auto qkvz = build_qkvz(normed, il);
++            ggml_tensor * qkv_raw = qkvz.first;
++            ggml_tensor * z       = qkvz.second;
++
++            ggml_tensor * beta_raw  = nullptr;
++            ggml_tensor * alpha_raw = nullptr;
++            const int64_t num_v_heads = hparams.ssm_dt_rank;
++            if (model.layers[il].ssm_beta_alpha_cat) {
++                ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, normed);
++                cb(ba, "beta_alpha", il);
++                beta_raw = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
++                        ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
++                alpha_raw = ggml_view_3d(ctx0, ba, num_v_heads, n_seq_tokens, n_seqs,
++                        ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
++            } else {
++                beta_raw = build_lora_mm(model.layers[il].ssm_beta, normed);
++                beta_raw = ggml_reshape_4d(ctx0, beta_raw, 1, num_v_heads, n_seq_tokens, n_seqs);
++                alpha_raw = build_lora_mm(model.layers[il].ssm_alpha, normed);
++                alpha_raw = ggml_reshape_3d(ctx0, alpha_raw, num_v_heads, n_seq_tokens, n_seqs);
++            }
++            cb(beta_raw, "beta", il);
++            cb(alpha_raw, "alpha", il);
++
++            ggml_tensor * qkv_eff   = qkv_raw;
++            ggml_tensor * beta_eff  = beta_raw;
++            ggml_tensor * alpha_eff = alpha_raw;
++            if (r > 0) {
++                GGML_ASSERT(saved[j].qkv != nullptr && saved[j].beta != nullptr && saved[j].alpha != nullptr);
++                qkv_eff   = lt_select_3d(ctx0, qkv_raw,   saved[j].qkv,   shadow, n_seq_tokens, n_seqs);
++                beta_eff  = lt_select_beta(ctx0, beta_raw, saved[j].beta, shadow, n_seq_tokens, n_seqs);
++                alpha_eff = lt_select_3d(ctx0, alpha_raw, saved[j].alpha, shadow, n_seq_tokens, n_seqs);
++            }
++            saved[j].qkv   = qkv_eff;
++            saved[j].beta  = beta_eff;
++            saved[j].alpha = alpha_eff;
++
++            ggml_tensor * attn_out = build_gdn_proj_recurrence(inp_recr, il, qkv_eff, beta_eff, alpha_eff, z, true);
++            ggml_tensor * attn_res = ggml_add(ctx0, attn_out, layer_in);
++            cb(attn_res, "attn_residual", il);
++
++            ggml_tensor * ffn_resid = attn_res;
++            ggml_tensor * post_norm = build_norm(attn_res, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
++            cb(post_norm, "attn_post_norm", il);
++            ggml_tensor * ffn_out = build_layer_ffn(post_norm, il);
++            cb(ffn_out, "ffn_out", il);
++            ggml_tensor * full = ggml_add(ctx0, ffn_out, ffn_resid);
++            cb(full, "post_ffn", il);
++            full = build_cvec(full, il);
++            cb(full, "l_out", il);
++
++            cur = lt_select_2d(ctx0, full, layer_in, shadow, n_tok);
++        }
++
++        ggml_tensor * out = cur;
++        if (blk.loop_gate != nullptr) {
++            ggml_tensor * g = ggml_view_1d(ctx0, blk.loop_gate, 1, (size_t) r * blk.loop_gate->nb[0]);
++            ggml_tensor * hg = ggml_mul(ctx0, cur, g);
++            ggml_tensor * hbg = ggml_mul(ctx0, h_base_in, ggml_scale_bias(ctx0, g, -1.0f, 1.0f));
++            ggml_tensor * h_gated = ggml_add(ctx0, hg, hbg);
++            cb(h_gated, "loop_gate_blend", (int) blk.start);
++            out = lt_select_2d(ctx0, h_gated, h_base_in, shadow, n_tok);
++        }
++        return out;
++    };
++
++    for (uint32_t r = 0; r < R; ++r) {
++        ggml_tensor * pre_shadow = (r >= canon) ? one_minus_dyn : zero_mask;
++
++        ggml_tensor * shadow = pre_shadow;
++        if (lt_mode == LLAMA_LOOPTRANS_MODE_HARD_GREEDY && r > 0) {
++            shadow = ggml_add(ctx0, pre_shadow, halted);
++        } else if (lt_mode == LLAMA_LOOPTRANS_MODE_COMMITTED) {
++            ggml_tensor * ds = ggml_step(ctx0, ggml_scale_bias(ctx0, target, -1.0f, (float) r + 0.5f));
++            ds = ggml_mul(ctx0, ds, lt_dynamic);
++            shadow = ggml_add(ctx0, pre_shadow, ds);
++        }
++
++        ggml_tensor * h_prev = cur_hidden;
++        ggml_tensor * h_pass = run_pass(r, cur_hidden, shadow);
++
++        if (lt_mode == LLAMA_LOOPTRANS_MODE_SOFT || lt_mode == LLAMA_LOOPTRANS_MODE_SOFT_ST) {
++            if (r + 1 < R) {
++                GGML_ASSERT(blk.has_decider);
++                ggml_tensor * haz = build_halt_hazard(blk, h_pass, h_prev, r);
++                hazards.push_back(haz);
++            }
++            h_passes.push_back(h_pass);
++        } else if (lt_mode == LLAMA_LOOPTRANS_MODE_HARD_GREEDY) {
++            if (r + 1 < R) {
++                GGML_ASSERT(blk.has_decider);
++                ggml_tensor * haz = build_halt_hazard(blk, h_pass, h_prev, r);
++                ggml_tensor * w_r = nullptr;
++                if (r == 0) {
++                    w_r   = haz;
++                    rem_s = ggml_scale_bias(ctx0, haz, -1.0f, 1.0f);
++                    cum_s = w_r;
++                } else {
++                    w_r   = ggml_mul(ctx0, rem_s, haz);
++                    cum_s = ggml_add(ctx0, cum_s, w_r);
++                    rem_s = ggml_mul(ctx0, rem_s, ggml_scale_bias(ctx0, haz, -1.0f, 1.0f));
++                }
++                ggml_tensor * stop_arg = ggml_scale_bias(ctx0, cum_s, 1.0f, 1e-7f - cparams.looptrans_halt_threshold);
++                ggml_tensor * stop_now = ggml_step(ctx0, stop_arg);
++                ggml_tensor * active = lt_dynamic;
++                if (halted != nullptr) {
++                    active = ggml_mul(ctx0, lt_dynamic, ggml_scale_bias(ctx0, halted, -1.0f, 1.0f));
++                }
++                ggml_tensor * newly = ggml_mul(ctx0, active, stop_now);
++                halted = halted != nullptr ? ggml_add(ctx0, halted, newly) : newly;
++            }
++        }
++
++        cur_hidden = h_pass;
++    }
++
++    if (lt_mode == LLAMA_LOOPTRANS_MODE_SOFT || lt_mode == LLAMA_LOOPTRANS_MODE_SOFT_ST) {
++        std::vector<ggml_tensor *> w_soft(R, nullptr);
++        if (R == 1) {
++            w_soft[0] = ggml_scale_bias(ctx0, lt_dynamic, 0.0f, 1.0f);
++        } else {
++            ggml_tensor * remw = nullptr;
++            for (uint32_t r = 0; r + 1 < R; ++r) {
++                ggml_tensor * haz = hazards[r];
++                if (r == 0) {
++                    w_soft[0] = haz;
++                    remw = ggml_scale_bias(ctx0, haz, -1.0f, 1.0f);
++                } else {
++                    w_soft[r] = ggml_mul(ctx0, remw, haz);
++                    remw = ggml_mul(ctx0, remw, ggml_scale_bias(ctx0, haz, -1.0f, 1.0f));
++                }
++            }
++            w_soft[R - 1] = remw;
++        }
++
++        std::vector<ggml_tensor *> w_use(R, nullptr);
++        if (lt_mode == LLAMA_LOOPTRANS_MODE_SOFT) {
++            w_use = w_soft;
++        } else {
++            std::vector<ggml_tensor *> w_hard(R, nullptr);
++            if (R == 1) {
++                w_hard[0] = ggml_scale_bias(ctx0, lt_dynamic, 0.0f, 1.0f);
++            } else {
++                ggml_tensor * cumw = nullptr;
++                ggml_tensor * reached_prev = nullptr;
++                for (uint32_t r = 0; r < R; ++r) {
++                    cumw = (r == 0) ? w_soft[0] : ggml_add(ctx0, cumw, w_soft[r]);
++                    ggml_tensor * reached = ggml_step(ctx0, ggml_scale_bias(ctx0, cumw, 1.0f, 1e-7f - cparams.looptrans_halt_threshold));
++                    w_hard[r] = (r == 0) ? reached : ggml_sub(ctx0, reached, reached_prev);
++                    reached_prev = reached;
++                }
++                // if no pass reached the threshold, torch.argmax returns index 0
++                w_hard[0] = ggml_add(ctx0, w_hard[0], ggml_scale_bias(ctx0, reached_prev, -1.0f, 1.0f));
++            }
++            const float eps = cparams.looptrans_st_mix_eps;
++            for (uint32_t r = 0; r < R; ++r) {
++                ggml_tensor * w_st = ggml_add(ctx0, ggml_sub(ctx0, w_hard[r], w_soft[r]), w_soft[r]);
++                w_use[r] = ggml_add(ctx0,
++                        ggml_scale_bias(ctx0, w_st, 1.0f - eps, 0.0f),
++                        ggml_scale_bias(ctx0, w_soft[r], eps, 0.0f));
++            }
++        }
++
++        ggml_tensor * h_dec = nullptr;
++        for (uint32_t r = 0; r < R; ++r) {
++            ggml_tensor * w2 = ggml_reshape_2d(ctx0, w_use[r], 1, n_tok);
++            ggml_tensor * term = ggml_mul(ctx0, h_passes[r], w2);
++            h_dec = (r == 0) ? term : ggml_add(ctx0, h_dec, term);
++        }
++        cb(h_dec, "loop_soft_mix", (int) blk.start);
++        ggml_tensor * h_last = h_passes[R - 1];
++        // prefill rows keep the canonical last pass, decode rows use the mixture
++        cur_hidden = lt_select_2d(ctx0, h_last, h_dec, lt_dynamic, n_tok);
++    }
++
++    return cur_hidden;
++}
++
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index 99cc794..8eb378c 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2219,7 +2219,7 @@ struct llama_model_hrm_text : public llama_model_base {
+     llama_model_hrm_text(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+-    uint32_t graph_nodes_per_tensor() const override { return 64; }
++    uint32_t graph_nodes_per_tensor() const override { return 128; }
+ 
+     struct graph : public llm_graph_context {
+         graph(const llm_graph_params & params);
+@@ -3042,6 +3042,17 @@ struct llama_looptrans_block {
+     uint32_t slot_base  = 0;  // first logical slot of pass 0
+     struct ggml_tensor * iter_embed = nullptr; // [n_embd, max_passes] (optional)
+     struct ggml_tensor * loop_gate  = nullptr; // [max_passes] (optional)
++    // Plan-A per-token halting decider (optional; all or none per block)
++    bool has_decider = false;
++    int64_t halt_hidden = 0;
++    struct ggml_tensor * halt_norm_h   = nullptr; // [n_embd]
++    struct ggml_tensor * halt_norm_d   = nullptr; // [n_embd]
++    struct ggml_tensor * halt_fc1_w    = nullptr; // [2*n_embd+1, halt_hidden]
++    struct ggml_tensor * halt_fc1_pass = nullptr; // [halt_hidden, max_passes] (pass columns transposed)
++    struct ggml_tensor * halt_fc1_b    = nullptr; // [halt_hidden]
++    struct ggml_tensor * halt_fc2_w    = nullptr; // [halt_hidden, 1]
++    struct ggml_tensor * halt_fc2_b    = nullptr; // [1]
++    struct ggml_tensor * halt_pass_bias = nullptr; // [max_passes-1]
+ };
+ 
+ struct llama_model_looptrans : public llama_model_qwen35 {
+@@ -3106,6 +3117,22 @@ struct llama_model_looptrans : public llama_model_qwen35 {
+ 
+         // shadow pass: only advance conv/GDN state with frozen projections, hidden unchanged
+         void build_gdn_shadow(llm_graph_input_rs * inp, int il, const gdn_saved & saved);
++
++        // LoopTransV2 Plan-A halting decider: sigmoid hazard for pass r from h_cand and h_prev
++        ggml_tensor * build_halt_hazard(
++                const llama_looptrans_block & blk,
++                ggml_tensor * h_cand,
++                ggml_tensor * h_prev,
++                uint32_t pass_idx);
++
++        // LoopTransV2 Plan-A dynamic loop block execution (soft / soft_st / hard_greedy / committed)
++        ggml_tensor * build_loop_block_dynamic(
++                llm_graph_input_rs * inp_recr,
++                ggml_tensor * inpL,
++                const llama_looptrans_block & blk,
++                ggml_tensor * lt_dynamic,
++                ggml_tensor * lt_depth,
++                uint32_t block_idx);
+     };
+ };
+ 
+diff --git a/tools/looptrans-parity.cpp b/tools/looptrans-parity.cpp
+index 3476a55..097bf8e 100644
+--- a/tools/looptrans-parity.cpp
++++ b/tools/looptrans-parity.cpp
+@@ -1,12 +1,26 @@
+-// looptrans-parity: tiny CPU parity/smoke tool for the looptrans llama.cpp draft.
+-// usage: looptrans-parity <model.gguf> <tok1,tok2,...> [--greedy N] [--dump-logits path]
++// looptrans-parity: CPU/Vulkan parity/smoke tool for the looptrans llama.cpp runtime.
++// usage: looptrans-parity <model.gguf> <tok1,tok2,...> [options]
++//   --greedy N                 greedy decode N tokens (generated tokens are dynamic in non-canonical modes)
++//   --ngl N                    GPU layers
++//   --dump-logits path         dump the last-position logits (f32)
++//   --mode MODE                canonical|soft|soft_st|hard_greedy|committed (default canonical)
++//   --threshold F              halting threshold (default 0.5)
++//   --st-eps F                 soft_st mixture epsilon (default 0.05)
++//   --decode-last K            mark the last K prompt tokens as dynamic/decode
++//   --decode-indices a,b,c     mark these prompt token indices as dynamic/decode
++//   --depth d0,d1,d2           fixed per-loop-block depths (params.fixed_depths, committed mode)
++//   --token-depths i:d0,d1,d2;i:...  per-prompt-token depths for committed mode
+ #include "llama.h"
++#include "../src/llama-ext.h"
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <string>
+ #include <vector>
++#include <map>
++#include <array>
+ #include <algorithm>
++#include <cmath>
+ 
+ static std::vector<llama_token> parse_ids(const char * s) {
+     std::vector<llama_token> out;
+@@ -22,16 +36,81 @@ static std::vector<llama_token> parse_ids(const char * s) {
+     return out;
+ }
+ 
++static std::vector<int> parse_ints(const char * s) {
++    std::vector<int> out;
++    const char * p = s;
++    while (*p) {
++        char * end = nullptr;
++        long v = strtol(p, &end, 10);
++        if (end == p) { ++p; continue; }
++        out.push_back((int) v);
++        p = end;
++        while (*p == ',' || *p == ' ') ++p;
++    }
++    return out;
++}
++
+ int main(int argc, char ** argv) {
+-    if (argc < 3) { fprintf(stderr, "usage: %s model.gguf ids [--greedy N] [--dump-logits path]\n", argv[0]); return 2; }
++    if (argc < 3) {
++        fprintf(stderr, "usage: %s model.gguf ids [--mode canonical|soft|soft_st|hard_greedy|committed] [--greedy N] [--ngl N] [--dump-logits path]\n", argv[0]);
++        return 2;
++    }
+     std::vector<llama_token> ids = parse_ids(argv[2]);
+     int greedy_n = 0;
+     int ngl = 0;
++    int decode_last = 0;
+     const char * dump = nullptr;
++    const char * mode_s = "canonical";
++    float threshold = 0.5f;
++    float st_eps = 0.05f;
++    std::vector<int> decode_indices;
++    std::vector<int> fixed_depths(4, 0);
++    std::map<int, std::array<int, 4>> token_depths;
++
+     for (int i = 3; i < argc; ++i) {
+         if (!strcmp(argv[i], "--greedy") && i + 1 < argc) greedy_n = atoi(argv[++i]);
+         else if (!strcmp(argv[i], "--ngl") && i + 1 < argc) ngl = atoi(argv[++i]);
+         else if (!strcmp(argv[i], "--dump-logits") && i + 1 < argc) dump = argv[++i];
++        else if (!strcmp(argv[i], "--mode") && i + 1 < argc) mode_s = argv[++i];
++        else if (!strcmp(argv[i], "--threshold") && i + 1 < argc) threshold = (float) atof(argv[++i]);
++        else if (!strcmp(argv[i], "--st-eps") && i + 1 < argc) st_eps = (float) atof(argv[++i]);
++        else if (!strcmp(argv[i], "--decode-last") && i + 1 < argc) decode_last = atoi(argv[++i]);
++        else if (!strcmp(argv[i], "--decode-indices") && i + 1 < argc) decode_indices = parse_ints(argv[++i]);
++        else if (!strcmp(argv[i], "--depth") && i + 1 < argc) {
++            auto v = parse_ints(argv[++i]);
++            for (size_t k = 0; k < v.size() && k < 4; ++k) fixed_depths[k] = v[k];
++        } else if (!strcmp(argv[i], "--token-depths") && i + 1 < argc) {
++            std::string spec = argv[++i];
++            size_t pos = 0;
++            while (pos < spec.size()) {
++                size_t semi = spec.find(';', pos);
++                std::string item = spec.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos);
++                size_t colon = item.find(':');
++                if (colon != std::string::npos) {
++                    int ti = atoi(item.substr(0, colon).c_str());
++                    auto dv = parse_ints(item.substr(colon + 1).c_str());
++                    std::array<int, 4> arr = {0, 0, 0, 0};
++                    for (size_t k = 0; k < dv.size() && k < 4; ++k) arr[k] = dv[k];
++                    token_depths[ti] = arr;
++                }
++                if (semi == std::string::npos) break;
++                pos = semi + 1;
++            }
++        } else {
++            fprintf(stderr, "unknown option: %s\n", argv[i]);
++            return 2;
++        }
++    }
++
++    const int mode = !strcmp(mode_s, "canonical") ? LLAMA_LOOPTRANS_MODE_CANONICAL
++                   : !strcmp(mode_s, "soft") ? LLAMA_LOOPTRANS_MODE_SOFT
++                   : !strcmp(mode_s, "soft_st") ? LLAMA_LOOPTRANS_MODE_SOFT_ST
++                   : !strcmp(mode_s, "hard_greedy") ? LLAMA_LOOPTRANS_MODE_HARD_GREEDY
++                   : !strcmp(mode_s, "committed") ? LLAMA_LOOPTRANS_MODE_COMMITTED
++                   : -1;
++    if (mode < 0) {
++        fprintf(stderr, "invalid --mode %s\n", mode_s);
++        return 2;
+     }
+ 
+     llama_backend_init();
+@@ -50,12 +129,23 @@ int main(int argc, char ** argv) {
+     llama_context * ctx = llama_init_from_model(model, cparams);
+     if (!ctx) { fprintf(stderr, "failed to create context\n"); return 1; }
+ 
++    llama_looptrans_params lt_params = llama_looptrans_default_params();
++    lt_params.mode = (llama_looptrans_mode) mode;
++    lt_params.halt_threshold = threshold;
++    lt_params.st_mix_eps = st_eps;
++    for (int b = 0; b < 4; ++b) lt_params.fixed_depths[b] = fixed_depths[b];
++    llama_looptrans_set_params(ctx, &lt_params);
++
+     const llama_vocab * vocab = llama_model_get_vocab(model);
+     const int n_vocab = llama_vocab_n_tokens(vocab);
+ 
+     int pos = 0;
+     int32_t last_idx = -1;
+-    auto run_batch = [&](const std::vector<llama_token> & toks, bool logits_last) -> bool {
++
++    auto run_batch = [&](const std::vector<llama_token> & toks,
++                         const std::map<int, bool> & dyn_flags,
++                         const std::map<int, std::array<int, 4>> & depths,
++                         bool logits_last) -> bool {
+         llama_batch_ext * batch = llama_batch_ext_init(ctx);
+         last_idx = -1;
+         for (size_t i = 0; i < toks.size(); ++i) {
+@@ -63,6 +153,20 @@ int main(int argc, char ** argv) {
+             if (idx < 0) { fprintf(stderr, "add_token failed %d\n", idx); return false; }
+             llama_pos p = pos + (int) i;
+             llama_batch_ext_set_pos(batch, idx, &p);
++            if (mode != LLAMA_LOOPTRANS_MODE_CANONICAL) {
++                auto it = dyn_flags.find((int) i);
++                if (it != dyn_flags.end() && it->second) {
++                    llama_batch_ext_set_looptrans_dynamic(batch, idx, true);
++                }
++                auto dit = depths.find((int) i);
++                if (dit != depths.end()) {
++                    for (int b = 0; b < 4; ++b) {
++                        if (dit->second[b] > 0) {
++                            llama_batch_ext_set_looptrans_depth(batch, idx, b, dit->second[b]);
++                        }
++                    }
++                }
++            }
+             if (logits_last && i + 1 == toks.size()) {
+                 llama_batch_ext_set_output_logits(batch, idx, true);
+                 last_idx = idx;
+@@ -75,11 +179,24 @@ int main(int argc, char ** argv) {
+         return true;
+     };
+ 
+-    if (!run_batch(ids, true)) return 1;
++    // initial prompt dynamics
++    std::map<int, bool> prompt_dyn;
++    for (int i = 0; i < decode_last; ++i) {
++        int idx = (int) ids.size() - 1 - i;
++        if (idx >= 0) prompt_dyn[idx] = true;
++    }
++    for (int i : decode_indices) {
++        if (i >= 0 && i < (int) ids.size()) prompt_dyn[i] = true;
++    }
++    std::map<int, std::array<int, 4>> prompt_depths;
++    for (auto & kv : token_depths) {
++        if (kv.first >= 0 && kv.first < (int) ids.size()) prompt_depths[kv.first] = kv.second;
++    }
++
++    if (!run_batch(ids, prompt_dyn, prompt_depths, true)) return 1;
+     const float * logits = llama_get_logits_ith(ctx, last_idx);
+     if (!logits) { fprintf(stderr, "no logits\n"); return 1; }
+ 
+-    // top-5
+     std::vector<int> top(n_vocab);
+     for (int i = 0; i < n_vocab; ++i) top[i] = i;
+     std::partial_sort(top.begin(), top.begin() + 5, top.end(), [&](int a, int b) { return logits[a] > logits[b]; });
+@@ -97,13 +214,15 @@ int main(int argc, char ** argv) {
+     llama_token next = top[0];
+     gen.push_back(next);
+     for (int step = 1; step < greedy_n; ++step) {
+-        if (!run_batch({next}, true)) return 1;
++        if (next == 248044 || next == 248046) break;
++        std::map<int, bool> gen_dyn;
++        if (mode != LLAMA_LOOPTRANS_MODE_CANONICAL) gen_dyn[0] = true;
++        if (!run_batch({next}, gen_dyn, {}, true)) return 1;
+         logits = llama_get_logits_ith(ctx, last_idx);
+         int best = 0;
+         for (int i = 1; i < n_vocab; ++i) if (logits[i] > logits[best]) best = i;
+         next = best;
+         gen.push_back(next);
+-        if (next == 248044 || next == 248046) break;
+     }
+     printf("greedy:");
+     for (auto t : gen) printf(" %d", (int) t);
+diff --git a/tools/looptrans/check_parity.py b/tools/looptrans/check_parity.py
+new file mode 100755
+index 0000000..30f466f
+--- /dev/null
++++ b/tools/looptrans/check_parity.py
+@@ -0,0 +1,93 @@
++#!/usr/bin/env python3
++"""Run LoopTransV2 llama.cpp vs PyTorch reference parity cases (CPU/Vulkan, all modes).
++
++Requires a converted GGUF (see LOOPTRANS.md) and the reference loop-q35 tree.
++Compares top-5 / argmax logits and greedy token sequences; prints PASS/FAIL and stats.
++"""
++import argparse
++import re
++import subprocess
++from pathlib import Path
++
++import numpy as np
++
++ROOT = Path(__file__).resolve().parents[2]
++DEFAULT_IDS = "248045,846,198,3710,369,220,16,22,2942,220,16,24,30,6712,279,21261,13,248046,198,248045,846,198,3710,369,220,16,24"
++
++
++def run(cmd, cwd=None):
++    out = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
++    if out.returncode != 0:
++        raise RuntimeError(f"command failed ({out.returncode}): {' '.join(cmd)}\n{out.stderr[-1000:]}")
++    return out.stdout
++
++
++def parse_top5(out):
++    return [(int(m.group(1)), float(m.group(2))) for m in re.finditer(r"^top\d+=(\d+) ([0-9.eE+-]+)$", out, re.M)]
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--gguf", required=True)
++    ap.add_argument("--loop-q35-dir", default=str(ROOT.parent / "loop-q35"))
++    ap.add_argument("--dynamic-dir", required=True, help="fake or real V2 dynamic export dir")
++    ap.add_argument("--parity-bin", default="/tmp/looptrans-parity")
++    ap.add_argument("--ids", default=DEFAULT_IDS)
++    ap.add_argument("--cases", default="canonical,committed,soft,soft_st,hard_greedy")
++    ap.add_argument("--greedy", type=int, default=4)
++    ap.add_argument("--threshold", type=float, default=0.5)
++    args = ap.parse_args()
++
++    ids = args.ids
++    dynamic = bool(args.dynamic_dir)
++    failures = 0
++    for case in args.cases.split(","):
++        case = case.strip()
++        if not case:
++            continue
++        common = []
++        if case == "canonical":
++            mode = "canonical"
++            extra = []
++        elif case == "committed":
++            mode = "committed"
++            extra = ["--decode-last", "4", "--depth", "1,2,1"]
++        elif case == "committed_canon":
++            mode = "committed"
++            extra = ["--decode-last", "4", "--depth", "2,3,2"]
++        else:
++            mode = case
++            extra = ["--decode-last", "4", "--threshold", str(args.threshold)]
++        lm = f"/tmp/looptrans_parity_{case}.bin"
++        log = run([
++            args.parity_bin, args.gguf, ids, "--mode", mode,
++            *extra, "--dump-logits", lm, "--greedy", str(args.greedy),
++        ])
++        ref_cmd = [
++            "python3", str(Path(__file__).with_name("ref_forward.py")),
++            "--loop-q35-dir", args.loop_q35_dir,
++            "--dynamic-dir", args.dynamic_dir,
++            "--ids", ids, "--mode", mode,
++            *extra, "--out", f"/tmp/looptrans_ref_{case}.npy",
++            "--greedy", str(args.greedy),
++        ]
++        ref = run(ref_cmd)
++        a = np.load(f"/tmp/looptrans_ref_{case}.npy").astype(np.float64)
++        b = np.frombuffer(open(lm, "rb").read(), np.float32).astype(np.float64)
++        maxabs = float(np.abs(a - b).max())
++        rmse = float(np.sqrt(((a - b) ** 2).mean()))
++        top_l = [t for t, _ in parse_top5(log)]
++        top_t = [int(i) for i in np.argsort(-a)[:5]]
++        g_l = re.search(r"^greedy: ([0-9 ]+)", log, re.M).group(1).strip()
++        g_t = re.search(r"^torch greedy: \[([0-9, ]+)\]", ref, re.M).group(1)
++        g_t = " ".join(x.strip() for x in g_t.split(","))
++        ok = (a.argmax() == b.argmax()) and (g_l == g_t) and (maxabs < 0.35)
++        print(f"[{'PASS' if ok else 'FAIL'}] {case:15s} maxabs={maxabs:.4f} rmse={rmse:.4f} "
++              f"argmax={a.argmax()}/{b.argmax()} top5={top_t==top_l} greedy={' '.join(g_l.split())} vs {' '.join(g_t.split())}")
++        failures += 0 if ok else 1
++    return 1 if failures else 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
++
+diff --git a/tools/looptrans/make_fake_v2.py b/tools/looptrans/make_fake_v2.py
+index 0bcb697..aeddc1b 100755
+--- a/tools/looptrans/make_fake_v2.py
++++ b/tools/looptrans/make_fake_v2.py
+@@ -2,8 +2,9 @@
+ """Create a deterministic fake LoopTransV2 Plan-A dynamic export for parity tests.
+ 
+ The real V2 training is still running, so this fabricates the Plan-A payload
+-(random iter_embed / block_loop_gates, seed=0) next to a symlink of the base
+-t0599M weights.  Use with convert_hf_to_gguf.py to produce the 45-slot GGUF.
++(random iter_embed / block_loop_gates / halting_deciders, seed=0) next to a
++symlink of the base t0599M weights.  Use with convert_hf_to_gguf.py to produce
++the 45-slot GGUF.
+ """
+ import argparse
+ import json
+@@ -20,6 +21,18 @@ def main() -> int:
+     ap.add_argument("--base-dir", required=True, help="loop-q35/build/model (config/tokenizer/weights)")
+     ap.add_argument("--out-dir", required=True)
+     ap.add_argument("--seed", type=int, default=0)
++    ap.add_argument(
++        "--decider-fc2-scale",
++        type=float,
++        default=0.05,
++        help="std of the random fc2 weights; 0.0 reproduces the reference default init (hazard from pass_bias only)",
++    )
++    ap.add_argument(
++        "--pass-bias-scale",
++        type=float,
++        default=1.0,
++        help="multiplier for the canonical pass_bias init values (0.0 makes halting strictly input-dependent)",
++    )
+     args = ap.parse_args()
+ 
+     base = Path(args.base_dir)
+@@ -46,12 +59,7 @@ def main() -> int:
+             "max_depths": {"4": 3, "8": 4, "12": 3},
+             "canon_depths": {"4": 2, "8": 3, "12": 2},
+         },
+-        "dynamic_tensors": [
+-            "iter_embed.4", "iter_embed.8", "iter_embed.12",
+-            "block_loop_gates.4", "block_loop_gates.8", "block_loop_gates.12",
+-        ],
+     }
+-    (out / "dynamic_loop_v2.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+ 
+     torch.manual_seed(args.seed)
+     sd = {}
+@@ -59,6 +67,33 @@ def main() -> int:
+     for l, mx in ((4, 3), (8, 4), (12, 3)):
+         sd[f"iter_embed.{l}"] = torch.randn(mx, 2048, dtype=torch.float32) * 0.02
+         sd[f"block_loop_gates.{l}"] = torch.tensor(gates_by_len[mx], dtype=torch.float32)
++
++    # Plan-A halting deciders: same parameter shapes as BlockHaltingDecider in model_v2.py
++    d_model = 2048
++    hidden = 256
++    canon_by_blk = {4: 2, 8: 3, 12: 2}
++    for l, mx in ((4, 3), (8, 4), (12, 3)):
++        canon = canon_by_blk[l]
++        in_dim = 2 * d_model + 1 + mx
++        p = f"halting_deciders.{l}."
++        sd[p + "norm_h_w"] = torch.ones(d_model, dtype=torch.float32)
++        sd[p + "norm_d_w"] = torch.ones(d_model, dtype=torch.float32)
++        sd[p + "fc1.weight"] = torch.randn(hidden, in_dim, dtype=torch.float32) * 0.01
++        sd[p + "fc1.bias"] = torch.randn(hidden, dtype=torch.float32) * 0.005
++        sd[p + "fc2.weight"] = torch.randn(1, hidden, dtype=torch.float32) * args.decider_fc2_scale
++        sd[p + "fc2.bias"] = torch.randn(1, dtype=torch.float32) * args.decider_fc2_scale
++        bias = torch.zeros(max(1, mx - 1), dtype=torch.float32)
++        for r in range(mx - 1):
++            if r < canon - 1:
++                bias[r] = -2.2
++            elif r == canon - 1:
++                bias[r] = 1.7
++        sd[p + "pass_bias"] = bias * args.pass_bias_scale
++
++    meta["dynamic_tensors"] = sorted(sd.keys())
++    meta["decider_fc2_scale"] = args.decider_fc2_scale
++    meta["pass_bias_scale"] = args.pass_bias_scale
++    (out / "dynamic_loop_v2.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+     save_file(sd, str(out / "dynamic_loop_v2.safetensors"))
+     print(f"wrote fake dynamic export to {out}")
+     return 0
+diff --git a/tools/looptrans/ref_forward.py b/tools/looptrans/ref_forward.py
+index 56ef7c0..2f43301 100755
+--- a/tools/looptrans/ref_forward.py
++++ b/tools/looptrans/ref_forward.py
+@@ -4,9 +4,9 @@
+ Examples:
+   # t0599M canonical (36 slots)
+   python3 tools/looptrans/ref_forward.py --loop-q35-dir ../loop-q35 --ids 1,2,3 --out ref.npy
+-  # V2 Plan-A dynamic fixture (45 slots, iter_embed + gates + shadow passes for prefill)
++  # V2 Plan-A dynamic fixture (45 slots) with dynamic decode tokens
+   python3 tools/looptrans/ref_forward.py --loop-q35-dir ../loop-q35 \
+-      --dynamic-dir /tmp/looptrans-v2-model --ids 1,2,3 --out ref_v2.npy
++      --dynamic-dir /tmp/looptrans-v2-model --mode hard_greedy --decode-last 4 --ids 1,2,3
+ """
+ import argparse
+ import sys
+@@ -15,12 +15,23 @@ from pathlib import Path
+ import numpy as np
+ import torch
+ 
++CANON_DEPTHS = {4: 2, 8: 3, 12: 2}
++LOOP_BLOCKS = (4, 8, 12)
++
+ 
+ def main() -> int:
+     ap = argparse.ArgumentParser()
+     ap.add_argument("--loop-q35-dir", required=True)
+     ap.add_argument("--ids", required=True, help="comma separated token ids")
+     ap.add_argument("--dynamic-dir", default=None, help="dir with dynamic_loop_v2.safetensors")
++    ap.add_argument("--mode", default="canonical",
++                    choices=["canonical", "soft", "soft_st", "hard_greedy", "committed"])
++    ap.add_argument("--threshold", type=float, default=0.5)
++    ap.add_argument("--st-eps", type=float, default=0.05)
++    ap.add_argument("--decode-last", type=int, default=0)
++    ap.add_argument("--decode-indices", default="")
++    ap.add_argument("--depth", default="", help="fixed per-loop-block depths, e.g. 2,3,2 (committed mode)")
++    ap.add_argument("--token-depths", default="", help="per-prompt-token depths i:d0,d1,d2;...")
+     ap.add_argument("--out", default=None, help="output .npy of the last-position logits (fp32)")
+     ap.add_argument("--greedy", type=int, default=0, help="also greedy-decode N tokens and print ids")
+     ap.add_argument("--threads", type=int, default=16)
+@@ -32,36 +43,70 @@ def main() -> int:
+     torch.set_num_threads(args.threads)
+     ids = [int(x) for x in args.ids.split(",") if x.strip()]
+ 
++    fixed_depths = {l: CANON_DEPTHS[l] for l in LOOP_BLOCKS}
++    if args.depth:
++        vals = [int(x) for x in args.depth.split(",") if x.strip()]
++        for k, l in enumerate(LOOP_BLOCKS):
++            if k < len(vals) and vals[k] > 0:
++                fixed_depths[l] = vals[k]
++    token_depths = {}
++    if args.token_depths:
++        for item in args.token_depths.split(";"):
++            if not item.strip():
++                continue
++            i_s, d_s = item.split(":")
++            vals = [int(x) for x in d_s.split(",")]
++            dd = dict(CANON_DEPTHS)
++            for k, l in enumerate(LOOP_BLOCKS):
++                if k < len(vals) and vals[k] > 0:
++                    dd[l] = vals[k]
++            token_depths[int(i_s)] = dd
++
+     model_path = root / "build/model/model.safetensors"
+-    if args.dynamic_dir:
++    if args.dynamic_dir or args.mode != "canonical":
+         from model_v2 import LoopedQwen35V2
+         from safetensors.torch import load_file
+         m = LoopedQwen35V2(str(model_path), device="cpu")
+         m.eval()
+         m.enable_dynamic_loop()
+-        sd = load_file(str(Path(args.dynamic_dir) / "dynamic_loop_v2.safetensors"))
+-        with torch.no_grad():
+-            for l in (4, 8, 12):
+-                m.iter_embed[str(l)].copy_(sd[f"iter_embed.{l}"])
+-                m.block_loop_gates[str(l)].copy_(sd[f"block_loop_gates.{l}"])
+-        run = lambda cur: _run_v2(m, cur)
++        if args.dynamic_dir:
++            sd = load_file(str(Path(args.dynamic_dir) / "dynamic_loop_v2.safetensors"))
++            res = m.load_state_dict(sd, strict=False)
++            if res.unexpected_keys:
++                raise RuntimeError(f"unexpected keys: {res.unexpected_keys[:4]}")
++        run = lambda cur, dmask, dmap: _run_v2(m, cur, dmask, dmap, args)
+     else:
+         from model_loop import LoopedQwen35
+         m = LoopedQwen35(str(model_path), device="cpu")
+         m.eval()
+-        run = lambda cur: m(torch.tensor([cur], dtype=torch.long))[0, -1].float().numpy()
++        run = lambda cur, dmask, dmap: _run_base(m, cur)
++        if args.mode != "canonical":
++            raise RuntimeError("non-canonical mode requires --dynamic-dir (V2 model)")
++
++    t0 = len(ids)
++    decode_idx = [int(x) for x in args.decode_indices.split(",") if x.strip()]
++    prompt_dyn = set(range(max(0, t0 - args.decode_last), t0)) | {i for i in decode_idx if 0 <= i < t0}
+ 
+-    last = run(ids)
++    def build_mask(cur):
++        T = len(cur)
++        dm = torch.zeros((1, T), dtype=torch.bool)
++        for i in range(T):
++            if i >= t0 or i in prompt_dyn:
++                dm[0, i] = True
++        return dm
++
++    last = run(list(ids), build_mask(ids), token_depths)
+     if args.out:
+         np.save(args.out, last)
+         print(f"saved last logits to {args.out}")
+     idx = np.argsort(-last)[:5]
+     print("torch top5:", [(int(i), round(float(last[i]), 4)) for i in idx])
++
+     if args.greedy > 0:
+         cur = list(ids)
+         gen = []
+         for _ in range(args.greedy):
+-            lg = run(cur)
++            lg = run(cur, build_mask(cur), token_depths if len(cur) == t0 else {})
+             nxt = int(np.argmax(lg))
+             gen.append(nxt)
+             cur.append(nxt)
+@@ -72,14 +117,52 @@ def main() -> int:
+ 
+ 
+ @torch.no_grad()
+-def _run_v2(m, cur):
++def _run_base(m, cur):
++    return m(torch.tensor([cur], dtype=torch.long))[0, -1].float().numpy()
++
++
++@torch.no_grad()
++def _run_v2(m, cur, dmask, token_depths, args):
+     t = torch.tensor([cur], dtype=torch.long)
+     h3, cos, sin = m.forward_prefix_0_3(t)
+-    dm = torch.zeros((1, len(cur)), dtype=torch.bool)
+-    h_out, _ = m.forward_ponder_from_3(h3, cos, sin, decode_mask=dm, mode="soft_st")
++    B, T = t.shape
++    if args.mode == "canonical":
++        h_out = m.forward_from_3_depth(
++            h3, cos, sin, depth_spec=dict(CANON_DEPTHS), decode_mask=dmask,
++            lock_prefill=False, out_mask=None,
++        )
++        return m.head_logits(h_out[0, -1:])[0].float().numpy()
++    if args.mode == "committed":
++        cd = {}
++        for l in LOOP_BLOCKS:
++            dm = torch.full((B, T), CANON_DEPTHS[l], dtype=torch.long)
++            fixed = _fixed_depths(args, l)
++            for ti in range(T):
++                if ti in token_depths:
++                    val = token_depths[ti][l]
++                else:
++                    val = fixed
++                dm[0, ti] = val
++            cd[l] = dm
++        h_out, _ = m.forward_ponder_from_3(
++            h3, cos, sin, decode_mask=dmask, mode="committed", committed_depths=cd,
++        )
++        return m.head_logits(h_out[0, -1:])[0].float().numpy()
++    h_out, _ = m.forward_ponder_from_3(
++        h3, cos, sin, decode_mask=dmask, mode=args.mode,
++        halt_threshold=args.threshold, st_mix_eps=args.st_eps,
++    )
+     return m.head_logits(h_out[0, -1:])[0].float().numpy()
+ 
+ 
++def _fixed_depths(args, l):
++    vals = [int(x) for x in args.depth.split(",") if x.strip()] if args.depth else []
++    for k, ll in enumerate(LOOP_BLOCKS):
++        if ll == l and k < len(vals) and vals[k] > 0:
++            return vals[k]
++    return CANON_DEPTHS[l]
++
++
+ if __name__ == "__main__":
+     raise SystemExit(main())
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 5fddbbf..1e391f0 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -162,6 +162,7 @@ struct server_batch {
+         int32_t span = 0;
+         int32_t span_type = 0;
+         int32_t attn_scope = 0;
++        bool lt_dynamic = false;
+         int32_t i_embd = -1; // row in embd, -1 if this is a token
+     };
+     std::vector<token> tokens;
+@@ -248,6 +249,11 @@ struct server_batch {
+         tokens[idx].attn_scope = scope;
+     }
+ 
++    void set_looptrans_dynamic(int32_t idx, bool dynamic) {
++        GGML_ASSERT(idx >= 0 && idx < (int32_t)tokens.size());
++        tokens[idx].lt_dynamic = dynamic;
++    }
++
+     // render the sub-batch [off, off + n_tokens) into view, index i in view is index off + i here
+     void render(int32_t off, int32_t n_tokens) {
+         GGML_ASSERT(off >= 0 && off < size());
+@@ -264,6 +270,7 @@ struct server_batch {
+             view.tokens.back().span       = t.span;
+             view.tokens.back().span_type  = t.span_type;
+             view.tokens.back().attn_scope = t.attn_scope;
++            view.tokens.back().lt_dynamic = t.lt_dynamic;
+         }
+     }
+ };
+@@ -645,6 +652,9 @@ struct server_slot {
+                     const llama_pos p = prompt.tokens.pos_next();
+                     const llama_pos pos[GGML_MROPE_SECTIONS] = { p, p, p, 0 };
+                     add_ok &= batch.add_embd(id, inp_embd.data() + (size_t) i * batch.n_embd, pos, i == n_rows - 1, false);
++                    if (add_ok) {
++                        batch.set_looptrans_dynamic(batch.size() - 1, true);
++                    }
+                     if (i < n_rows - 1) {
+                         prompt.tokens.push_back(tok_track);
+                     }
+@@ -654,6 +664,9 @@ struct server_slot {
+                 }
+             } else {
+                 add_ok &= batch.add(id, sampled, prompt.tokens.pos_next(), true, false);
++                if (add_ok) {
++                    batch.set_looptrans_dynamic(batch.size() - 1, true);
++                }
+             }
+ 
+             SLT_DBG(*this, "slot decode token, id=%d, n_ctx = %d, n_tokens = %d, truncated = %d\n",
+@@ -675,6 +688,11 @@ struct server_slot {
+             for (auto token : spec_draft) {
+                 add_ok &= batch.add(this->id, token, pos0++, true, false);
+             }
++            if (add_ok) {
++                for (int32_t idx : spec_i_batch) {
++                    batch.set_looptrans_dynamic(idx, true);
++                }
++            }
+         }
+ 
+         GGML_ASSERT(add_ok && "batch must be large enough to hold the sampled and draft tokens");
+@@ -4549,6 +4567,8 @@ private:
+ 
+                         // extract the logits only for the last token
+                         batch.set_output(batch.size() - 1, true);
++                        // LoopTransV2 Plan-A: the token that produces the first generated logits is dynamic
++                        batch.set_looptrans_dynamic(batch.size() - 1, true);
+ 
+                         // and at the answer of each packed question
+                         for (const int32_t pos : slot.task->decision.label_pos) {
+-- 
+2.34.1
+

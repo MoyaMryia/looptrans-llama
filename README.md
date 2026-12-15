@@ -10,7 +10,7 @@ LoopTransV2 fork 的**纯 patch 仓库**：不包含 llama.cpp 源码，只包�
   - date: 2026-12-14 15:02:18 +0100
   - tree: `e01ab11346ead8dcbe3a14174f43588cdd7940b7`
   - llama.cpp `1.1.1-dev`, ggml `1.2.0`
-- 当前 looptrans 分支：`8d3f903`（5 个提交，基于本地快照 `d0e1fc8`）
+- 当前 looptrans 分支：`f1360cb`（6 个提交，基于本地快照 `d0e1fc8`）
 
 ## 应用方式
 
@@ -43,6 +43,7 @@ git apply /path/to/looptrans-patches/looptrans.patch
 - `0003` `looptrans: staged fast-skip, KV hotspot profiler and quantized-KV FA fix`
 - `0004` `looptrans: ReplaySSM rollback, F16 RS A/B, and server hashed prefix cache`
 - `0005` `looptrans: add GPU backend audit mode`
+- `0006` `looptrans: record upstream llama.cpp baseline`
 
 ## 构建 / 自检（CPU + Vulkan 示例）
 

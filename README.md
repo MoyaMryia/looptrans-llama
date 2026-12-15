@@ -2,6 +2,12 @@
 
 LoopTransV2 fork 的**纯 patch 仓库**：不包含 llama.cpp 源码，只包含相对上游基线的 patch 系列和说明。
 
+## 配套模型（Hugging Face）
+
+- 模型仓库：[MoyaMryia/LoopTransV2-Qwen3.5-2B-Distil-Qwen3.8-Flash-Next](https://huggingface.co/MoyaMryia/LoopTransV2-Qwen3.5-2B-Distil-Qwen3.8-Flash-Next)
+  - GGUF 权重：`gguf/LoopTransV2-Qwen3.5-2B-bf16.gguf`（在模型仓库内）
+  - 本 patch 仓库是与该模型配套的 llama.cpp `looptrans` 推理实现；模型卡 README 已回链到本仓库。
+
 ## 上游基线
 
 - upstream: https://github.com/ggml-org/llama.cpp
@@ -14,7 +20,7 @@ LoopTransV2 fork 的**纯 patch 仓库**：不包含 llama.cpp 源码，只包�
 
 ## 应用方式
 
-### 方式 A：应用 patch 系列（推荐，保留 5 个提交）
+### 方式 A：应用 patch 系列（推荐，保留 6 个提交）
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp

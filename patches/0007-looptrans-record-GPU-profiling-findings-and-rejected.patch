@@ -1,7 +1,7 @@
 From ede318922daecbeae19e712735a22731f9081faf Mon Sep 17 00:00:00 2001
 From: MoyaMryia <MryiaMoya@outlook.com>
 Date: Wed, 16 Dec 2026 00:01:05 +0800
-Subject: [PATCH 7/7] looptrans: record GPU profiling findings and rejected
+Subject: [PATCH 7/8] looptrans: record GPU profiling findings and rejected
  experiments
 
 Assisted-by: Pi

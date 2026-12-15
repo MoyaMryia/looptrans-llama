@@ -1,7 +1,7 @@
 From f8a220591f2b86addfca139743d7e2476eaf39b5 Mon Sep 17 00:00:00 2001
 From: looptrans-draft <draft@local>
 Date: Tue, 15 Dec 2026 20:35:27 +0800
-Subject: [PATCH 3/7] looptrans: staged fast-skip, KV hotspot profiler and
+Subject: [PATCH 3/8] looptrans: staged fast-skip, KV hotspot profiler and
  quantized-KV FA fix
 
 - add llama-looptrans-prof diagnostics tool and KV hotspot test script

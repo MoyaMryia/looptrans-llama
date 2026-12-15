@@ -1,0 +1,32 @@
+From 5392b3aa389ad4f2b40945c4fbdfcf4dd439462d Mon Sep 17 00:00:00 2001
+From: MoyaMryia <MryiaMoya@outlook.com>
+Date: Wed, 16 Dec 2026 00:13:51 +0800
+Subject: [PATCH 8/8] looptrans: close GPU direction audit for Q8 prefill and
+ CUDA fusion
+
+Assisted-by: Pi
+---
+ LOOPTRANS.md | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/LOOPTRANS.md b/LOOPTRANS.md
+index 86a9af8..a64b8e6 100644
+--- a/LOOPTRANS.md
++++ b/LOOPTRANS.md
+@@ -463,3 +463,13 @@ done
+   - Q8 prefill 强制 F16 activation（B 侧）路径：无收益；
+   - 重排 Q/K norm+rope 并让 Q contiguous 以触发 `RMS_NORM_MUL_ROPE` fusion：额外 copy 抵消，无收益；
+   - 用 `ggml_l2_norm` 替代 `RMS_NORM + SCALE`：明显变慢（约 18.6 vs 22 tok/s）。
++
++### 12.1 方向收敛：Vulkan Q8 prefill 与 staged/CUDA 融合审计
++
++- **Vulkan Q8 prefill 慢是本地 Vulkan 后端/硬件路径问题，不是架构方向问题**：
++  - 该 Intel Arc (ARL) 设备有 `KHR_coopmat` f16 但 `bf16: 0`，coopmat int8 管线只在 RDNA3/4 启用；Q8_0 prefill 走 INT8 mmq（无 matrix core），140-token 约 1.3–1.7 s。
++  - 强制 Q8 权重 dequant→F16 走 coopmat F16 反而更慢（140-token 约 2.1–2.3 s）；BF16/F16 16-bit 权重 prefill 约 0.83 s。
++  - 迁移到 CUDA/Ampere+（含 Jetson Orin sm_87）时 Q8 MMQ 可走 INT8 tensor cores，不需要为 Vulkan 改模型/图结构；Vulkan 上长 prompt 可视情况用 BF16 GGUF，decode 主导场景用 Q8_0。
++- **CUDA fusion 兼容性审计**：导出 canonical/committed/hard_greedy 原始图节点顺序核对，LoopTrans 的 conv state / GDN prologue / GDN snapshot cpy 节点依赖与 Qwen3.5 delta-net 相同；CUDA 有 `ggml_cuda_gather_gdn_prologue` / `ggml_cuda_gather_ssm_conv_state` 的 gather pass（允许中间 view/noop 和其他分支节点），预期能命中 `SSM_CONV_STATE`、`GDN_PROLOGUE`、`GDN_CACHE` fusion。
++- **staged 开销**：hard_greedy 的 `build+alloc ≈ 2.6 ms/token`（阶段重建 5–8 个 stage，`reused=0`）是后端无关的 host 侧开销；Vulkan 上它占 decode ~5%，是后续真正可优化的架构点（需要 scheduler 级 stage 复用或更少 stage），其余小算子/融合差异可在目标集群按实测取舍。
++- **尝试但回退**：Vulkan `RMS_NORM+SCALE` fusion（GDN q/k L2 norm）实测无可见收益，不回合并保持上游 Vulkan 代码干净。
+-- 
+2.34.1
+

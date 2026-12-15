@@ -1,7 +1,7 @@
 From 66e58ca4055056bf230be641da2ba4040604ec3b Mon Sep 17 00:00:00 2001
 From: looptrans-draft <draft@local>
 Date: Tue, 15 Dec 2026 00:18:13 +0800
-Subject: [PATCH 1/6] looptrans: add LoopTransV2 (Qwen3.5 looped) arch draft
+Subject: [PATCH 1/7] looptrans: add LoopTransV2 (Qwen3.5 looped) arch draft
  with schedule expansion, V2 iter_embed/gates, and parity tooling
 
 ---

@@ -1,7 +1,7 @@
 From 8d3f903e84b70b095091ccb4931292f394e99bf2 Mon Sep 17 00:00:00 2001
 From: looptrans-draft <draft@local>
 Date: Tue, 15 Dec 2026 23:39:47 +0800
-Subject: [PATCH 5/6] looptrans: add GPU backend audit mode
+Subject: [PATCH 5/7] looptrans: add GPU backend audit mode
 
 - add --backend-audit to llama-looptrans-prof (supports_op matrix + JSON)
 - document Vulkan/CUDA migration audit results in LOOPTRANS.md

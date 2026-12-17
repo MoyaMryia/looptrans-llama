@@ -16,11 +16,11 @@ LoopTransV2 fork 的**纯 patch 仓库**：不包含 llama.cpp 源码，只包�
   - date: 2026-12-14 15:02:18 +0100
   - tree: `e01ab11346ead8dcbe3a14174f43588cdd7940b7`
   - llama.cpp `1.1.1-dev`, ggml `1.2.0`
-- 当前 looptrans 分支：`5392b3a`（8 个提交，基于本地快照 `d0e1fc8`）
+- 当前 looptrans 分支：`985a5f4`（11 个提交，基于本地快照 `d0e1fc8`）
 
 ## 应用方式
 
-### 方式 A：应用 patch 系列（推荐，保留 6 个提交）
+### 方式 A：应用 patch 系列（推荐，保留 11 个提交）
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp
@@ -52,6 +52,26 @@ git apply /path/to/looptrans-patches/looptrans.patch
 - `0006` `looptrans: record upstream llama.cpp baseline`
 - `0007` `looptrans: record GPU profiling findings and rejected experiments`
 - `0008` `looptrans: close GPU direction audit for Q8 prefill and CUDA fusion`
+- `0009` 复用冻结行的 GDN 门值，压缩遍只为活跃行计算门值，每个逻辑槽仍独立推进卷积和 GDN 状态。
+- `0010` 在 R/S 状态就位时直接读取缓存视图，跳过零行的清零、收集和复制。状态搬移、快照和 ReplaySSM 仍走原路径。
+- `0011` 增加 `tools/looptrans/check_reuse.py`，对比两次 profiler 导出的 token、退出深度及序列 0 的逐位 FP32 logits。用法见应用补丁后的 `LOOPTRANS.md` 第 6.1 节。
+
+已应用前 8 个补丁的源码仓库可以增量更新。
+
+```bash
+git am /path/to/looptrans-patches/patches/0009-*.patch /path/to/looptrans-patches/patches/001[01]-*.patch
+```
+
+### 复用改动的实测范围
+
+以 `5392b3a` 为对照，使用 LoopTransV2-Qwen3.5-2B BF16 和 4 道已有评测题。每个后端各跑 8 对，交替执行顺序。单序列 `hard_greedy`，`-t 6 -c 2048 -n 33 --warmup 4 --granularity none`，每次计入 28 个 decode 步骤。下表为每步平均耗时，单位为毫秒。
+
+| 后端 | 建图与分配，改动前 → 后 | 整步耗时，改动前 → 后 |
+| --- | ---: | ---: |
+| Core Ultra 9 285H CPU | 0.949 → 0.764 | 77.39 → 76.62 |
+| Intel 核显 Vulkan | 3.034 → 2.530 | 72.07 → 73.20 |
+
+两端每对的建图与分配耗时均下降。整步耗时在不同轮次有升有降，Vulkan 平均变慢 1.6%，尚未观察到稳定的端到端提速。另有 CPU 10 组、Vulkan 6 组输出对照，逐序列 token 和退出深度一致，序列 0 导出的 logits 逐位一致。
 
 ## 构建 / 自检（CPU + Vulkan 示例）
 

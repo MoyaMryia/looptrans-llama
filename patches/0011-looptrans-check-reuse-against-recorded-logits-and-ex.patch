@@ -1,0 +1,138 @@
+From 985a5f4e527f64cce524b1f773385ce0535d8f7f Mon Sep 17 00:00:00 2001
+From: MoyaMryia <MryiaMoya@outlook.com>
+Date: Thu, 17 Dec 2026 16:00:50 +0800
+Subject: [PATCH 11/11] looptrans: check reuse against recorded logits and exit
+ depths
+
+Compare paired profiler reports and FP32 dumps from two builds using the same backend. Document state and gate reuse and distinguish last-step node counts from decode timings.
+
+Assisted-by: GPT-6
+---
+ LOOPTRANS.md                   | 25 +++++++++++-
+ tools/looptrans/check_reuse.py | 71 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 95 insertions(+), 1 deletion(-)
+ create mode 100644 tools/looptrans/check_reuse.py
+
+diff --git a/LOOPTRANS.md b/LOOPTRANS.md
+index a64b8e6..8b89520 100644
+--- a/LOOPTRANS.md
++++ b/LOOPTRANS.md
+@@ -51,7 +51,7 @@
+ 每个循环块每遍 `r` 执行一次带 **per-token shadow mask** 的 `_trio_pass` 等价图：
+ 
+ - 真实遍（shadow=0）：`h_in = h + iter_embed[r]`（若有），三层 GDN 全量计算（含 out_proj/FFN），层间残差；块尾 `h = h_cur*g_r + h_base*(1-g_r)`（若有 loop_gate）。
+-- shadow 遍（shadow=1）：复用上一真实遍冻结的投影（qkv/beta/alpha），只推进该槽位 conv/GDN 状态，**投影/FFN/out_proj 结果丢弃、hidden 不变**（但 decider 仍在 shadow hidden 上算 hazard，与参考一致）。
++- shadow 遍（shadow=1）复用上一真实遍的 QKV 和门值，只推进该槽位的 conv/GDN 状态，hidden 保持不变。完整掩码路径仍先选择原始投影，再计算门值。
+ - **预填锁死 canonical**：`dynamic=false` 的 token 在 `r >= canon` 时强制 shadow；`dynamic=true` 的 decode token 按模式动态决定。
+ - 模式（`llama_looptrans_mode`）：
+   - `CANONICAL`：忽略动态标记，全部 token 按 canonical 调度。
+@@ -228,6 +228,29 @@ g++ -O2 -std=c++17 -Iinclude -Iggml/include tools/looptrans-parity.cpp \
+   - Vulkan (`-ngl 99`, 1-seq): `canonical` **13.73 tok/s** | `hard_greedy --no-fast-skip` **11.05 tok/s** | `hard_greedy` **13.41 tok/s**（`comp` 1339 ms 低于 canonical 1383 ms；shadow pass 耗时自 ~5.5 ms/step 降至 ~0.5–0.76 ms/step）。
+   - Vulkan 多并发（`-ngl 99`）：`--seqs 2` `hard_greedy` **28.38 tok/s**（vs no-skip 21.21，vs canonical 25.94）；`--seqs 4` `hard_greedy` **49.12 tok/s**（vs no-skip 38.11，vs canonical 46.01）。
+ 
++### 6.1 冻结行和原位状态的复用
++
++同一物理层在不同遍次共享 `ssm_dt` 和 `ssm_a`。对于冻结行，`sigmoid(beta_raw)` 和 `softplus(alpha_raw + ssm_dt) * ssm_a` 也保持不变。canonical、分段 hard_greedy 和快速 committed 路径直接复用这两个结果。压缩遍只更新活跃行。暂存区的形状和容量保持不变，每个逻辑槽仍独立执行卷积和 GDN 递推。
++
++当 `get_rs_in_place()` 确认所有状态位于各自缓存单元且无需清零、搬移或保留额外行时，LoopTrans 可直接读取 R/S 视图，省去每层零行的清零、收集和复制节点。F16 缓存仍转为 F32 后参与计算。快照、ReplaySSM 和需要搬移的状态沿用通用路径。
++
++用同一后端分别运行改动前后的 `llama-looptrans-prof`。下例使用两个独立构建目录，`MODEL` 为 GGUF 路径，`PROMPT` 为已有的完整提示文本。比较脚本依赖 NumPy。
++
++```bash
++out=$(mktemp -d)
++for version in before after; do
++    mkdir "$out/$version"
++    bin="$PWD/build-$version/bin"
++    LD_LIBRARY_PATH="$bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$bin/llama-looptrans-prof" \
++        -m "$MODEL" -p "$PROMPT" -t 6 -c 2048 -n 33 --warmup 4 \
++        --mode hard_greedy --granularity none --trace-tokens \
++        --json "$out/$version/greedy.json" --dump-logits "$out/$version/greedy.bin"
++done
++python3 tools/looptrans/check_reuse.py "$out/before" "$out/after"
++```
++
++脚本按文件名配对，比较预填轨迹、全部序列的生成 token 和退出深度，以及序列 0 导出的 FP32 logits 的每一位。节点数取最后一步，建图与分配时间以及总耗时按计时区间内每个 decode 步骤平均。
++
+ ---
+ 
+ ## 7. KV 热点诊断与量化 KV 的 CPU FA 修复
+diff --git a/tools/looptrans/check_reuse.py b/tools/looptrans/check_reuse.py
+new file mode 100644
+index 0000000..971ac7e
+--- /dev/null
++++ b/tools/looptrans/check_reuse.py
+@@ -0,0 +1,71 @@
++#!/usr/bin/env python3
++"""Check two directories of matching llama-looptrans-prof .json and .bin files."""
++
++import argparse
++import json
++from pathlib import Path
++
++import numpy as np
++
++
++def read_run(directory, name):
++    report = json.loads((directory / (name + ".json")).read_text(encoding="utf-8"))
++    generated = report["gen_token_traces"]
++    if not report["prefill_token_traces"] or not generated or report["decode"]["steps"] < 1:
++        raise ValueError(f"{directory}/{name}: need prefill and decode traces")
++    for row in generated:
++        row.pop("step_us", None)
++        if not row["chosen_depth"]:
++            raise ValueError(f"{directory}/{name}: missing exit depths")
++
++    # --dump-logits includes the prefill prediction and only sequence zero.
++    rows = sum(row["seq"] == 0 for row in generated)
++    path = directory / (name + ".bin")
++    if not rows or not path.stat().st_size or path.stat().st_size % (4 * rows):
++        raise ValueError(f"{path}: invalid FP32 logits size for {rows} rows")
++    logits = np.memmap(path, dtype=np.float32, mode="r").reshape(rows, -1)
++    if report["nan_count"] or not np.isfinite(logits).all():
++        raise ValueError(f"{directory}/{name}: non-finite values")
++    return report, logits
++
++
++def compare(before, after, name):
++    base, x = read_run(before, name)
++    test, y = read_run(after, name)
++    for key in ("model", "mode", "ngl", "seqs", "threshold", "kv_config", "granularity", "phase",
++                "prefill_token_traces", "gen_token_traces"):
++        if base[key] != test[key]:
++            raise ValueError(f"{name}: {key} changed")
++    if base["decode"]["steps"] != test["decode"]["steps"]:
++        raise ValueError(f"{name}: different number of timed decode steps")
++    devices = [{b["name"] for b in r["graph_summary"]["backends"]} for r in (base, test)]
++    if devices[0] != devices[1]:
++        raise ValueError(f"{name}: backend mismatch")
++    if x.shape != y.shape or not np.array_equal(x.view(np.uint32), y.view(np.uint32)):
++        raise ValueError(f"{name}: sequence 0 logits differ")
++
++    def summary(report):
++        d = report["decode"]
++        build = (d["build_us"] + d["alloc_us"]) / d["steps"]
++        wall = d["wall_us"] / d["steps"]
++        return f'{report["graph_summary"]["n_nodes"]} final nodes, {build:.0f} us build+alloc/step, {wall:.0f} us/step'
++
++    print(f"{name} OK ({len(x)} logits rows)  {summary(base)} -> {summary(test)}")
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("before", type=Path)
++    parser.add_argument("after", type=Path)
++    args = parser.parse_args()
++    if args.before.resolve() == args.after.resolve():
++        parser.error("use separate directories for the two builds")
++    names = {p.stem for p in args.before.glob("*.json")}
++    if not names or names != {p.stem for p in args.after.glob("*.json")}:
++        parser.error("expected the same non-empty set of JSON reports in each directory")
++    for name in sorted(names):
++        compare(args.before, args.after, name)
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.34.1
+

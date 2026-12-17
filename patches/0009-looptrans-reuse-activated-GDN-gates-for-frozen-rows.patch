@@ -1,0 +1,399 @@
+From ecd24f763cd7a198b05626b1598edd8019386195 Mon Sep 17 00:00:00 2001
+From: MoyaMryia <MryiaMoya@outlook.com>
+Date: Thu, 17 Dec 2026 15:53:56 +0800
+Subject: [PATCH 09/11] looptrans: reuse activated GDN gates for frozen rows
+
+Save sigmoid(beta) and the decay gate in the existing scratch slots. Compute them only for active rows during compaction and share them across shadow passes in staged, committed and canonical graphs. The recurrence and convolution states remain per slot.
+
+Assisted-by: GPT-6
+---
+ src/llama-context.cpp    |   6 +-
+ src/llama-graph.h        |   3 +-
+ src/models/looptrans.cpp | 168 +++++++++++++++++++--------------------
+ src/models/models.h      |  16 ++--
+ 4 files changed, 96 insertions(+), 97 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index f9a69e9..d216de9 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2217,14 +2217,14 @@ bool llama_context::lt_stage_scratch_ensure(int64_t n_tokens, const llama_looptr
+     for (int bank = 0; bank < 2; ++bank) {
+         lt_scratch.view.saved_qkv[bank].resize((size_t) max_blk_len);
+         lt_scratch.view.saved_beta[bank].resize((size_t) max_blk_len);
+-        lt_scratch.view.saved_alpha[bank].resize((size_t) max_blk_len);
++        lt_scratch.view.saved_gate[bank].resize((size_t) max_blk_len);
+         for (int j = 0; j < max_blk_len; ++j) {
+             lt_scratch.view.saved_qkv[bank][j] = ggml_new_tensor_2d(lt_scratch.ctx.get(), GGML_TYPE_F32, conv_dim, cap);
+             ggml_format_name(lt_scratch.view.saved_qkv[bank][j], "lt_scratch_qkv_%d_%d", bank, j);
+             lt_scratch.view.saved_beta[bank][j] = ggml_new_tensor_2d(lt_scratch.ctx.get(), GGML_TYPE_F32, n_v_heads, cap);
+             ggml_format_name(lt_scratch.view.saved_beta[bank][j], "lt_scratch_beta_%d_%d", bank, j);
+-            lt_scratch.view.saved_alpha[bank][j] = ggml_new_tensor_2d(lt_scratch.ctx.get(), GGML_TYPE_F32, n_v_heads, cap);
+-            ggml_format_name(lt_scratch.view.saved_alpha[bank][j], "lt_scratch_alpha_%d_%d", bank, j);
++            lt_scratch.view.saved_gate[bank][j] = ggml_new_tensor_2d(lt_scratch.ctx.get(), GGML_TYPE_F32, n_v_heads, cap);
++            ggml_format_name(lt_scratch.view.saved_gate[bank][j], "lt_scratch_gate_%d_%d", bank, j);
+         }
+     }
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 88417a3..846cea1 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -898,8 +898,9 @@ struct lt_stage_scratch_view {
+     ggml_tensor * h_cur = nullptr;              // F32 [n_embd, max_tokens]
+     // Double-buffered by (block_idx & 1) to prevent read/write aliasing in BRIDGE
+     std::vector<ggml_tensor *> saved_qkv[2];    // [max_blk_len], F32 [conv_dim, max_tokens]
++    // Store the activated beta and decay gate for all later passes of this block.
+     std::vector<ggml_tensor *> saved_beta[2];   // [max_blk_len], F32 [num_v_heads, max_tokens]
+-    std::vector<ggml_tensor *> saved_alpha[2];  // [max_blk_len], F32 [num_v_heads, max_tokens]
++    std::vector<ggml_tensor *> saved_gate[2];   // [max_blk_len], F32 [num_v_heads, max_tokens]
+ };
+ 
+ struct lt_stage_plan {
+diff --git a/src/models/looptrans.cpp b/src/models/looptrans.cpp
+index 4e34a03..ee5c78b 100644
+--- a/src/models/looptrans.cpp
++++ b/src/models/looptrans.cpp
+@@ -766,12 +766,30 @@ ggml_tensor * llama_model_looptrans::graph::build_layer_ffn(ggml_tensor * cur, c
+     return cur;
+ }
+ 
++// All slots of a physical layer share ssm_dt and ssm_a. A frozen row can
++// reuse both gates, while each slot still advances its own convolution and SSM.
++std::pair<ggml_tensor *, ggml_tensor *> llama_model_looptrans::graph::build_gdn_gates(
++        int           il,
++        ggml_tensor * beta_raw,
++        ggml_tensor * alpha_raw) {
++    ggml_tensor * beta = ggml_sigmoid(ctx0, beta_raw);
++    cb(beta, "beta_sigmoid", il);
++
++    ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha_raw, model.layers[il].ssm_dt);
++    ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
++    cb(alpha_softplus, "a_softplus", il);
++
++    ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);
++    cb(gate, "gate", il);
++    return { beta, gate };
++}
++
+ ggml_tensor * llama_model_looptrans::graph::build_gdn_recurrence_only(
+         llm_graph_input_rs * inp,
+         int                  il,
+         ggml_tensor *        qkv_mixed,
+-        ggml_tensor *        beta_raw,
+-        ggml_tensor *        alpha_raw) {
++        ggml_tensor *        beta,
++        ggml_tensor *        gate) {
+     const auto * mctx_cur = inp->mctx;
+ 
+     const int64_t d_inner      = hparams.ssm_d_inner;
+@@ -786,17 +804,6 @@ ggml_tensor * llama_model_looptrans::graph::build_gdn_recurrence_only(
+     GGML_ASSERT(ubatch.equal_seqs());
+     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
+ 
+-    ggml_tensor * beta = ggml_sigmoid(ctx0, beta_raw);
+-    cb(beta, "beta_sigmoid", il);
+-
+-    ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha_raw, model.layers[il].ssm_dt);
+-    ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
+-    cb(alpha_softplus, "a_softplus", il);
+-
+-    ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);
+-    cb(gate, "gate", il);
+-    gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
+-
+     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
+     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
+ 
+@@ -886,11 +893,13 @@ ggml_tensor * llama_model_looptrans::graph::build_gdn_proj_recurrence(
+         ggml_tensor *        beta_raw,
+         ggml_tensor *        alpha_raw,
+         ggml_tensor *        z,
+-        bool                 full) {
+-    ggml_tensor * output = build_gdn_recurrence_only(inp, il, qkv_mixed, beta_raw, alpha_raw);
+-    if (!full) {
+-        return nullptr;
++        gdn_saved *          save_out) {
++    auto [beta, gate] = build_gdn_gates(il, beta_raw, alpha_raw);
++    ggml_tensor * gate_4d = ggml_reshape_4d(ctx0, gate, 1, hparams.ssm_dt_rank, ubatch.n_seq_tokens, ubatch.n_seqs);
++    if (save_out != nullptr) {
++        *save_out = { qkv_mixed, beta, gate_4d };
+     }
++    ggml_tensor * output = build_gdn_recurrence_only(inp, il, qkv_mixed, beta, gate_4d);
+ 
+     const int64_t d_inner      = hparams.ssm_d_inner;
+     const int64_t num_v_heads  = hparams.ssm_dt_rank;
+@@ -947,13 +956,7 @@ ggml_tensor * llama_model_looptrans::graph::build_layer_body(
+         cb(beta_raw, "beta", il);
+         cb(alpha_raw, "alpha", il);
+ 
+-        if (save_out != nullptr) {
+-            save_out->qkv   = qkv_mixed;
+-            save_out->beta  = beta_raw;
+-            save_out->alpha = alpha_raw;
+-        }
+-
+-        cur = build_gdn_proj_recurrence(inp_recr, il, qkv_mixed, beta_raw, alpha_raw, z, true);
++        cur = build_gdn_proj_recurrence(inp_recr, il, qkv_mixed, beta_raw, alpha_raw, z, save_out);
+     } else {
+         cur = build_layer_attn(inp_attn, cur, inp_pos, il);
+     }
+@@ -987,11 +990,10 @@ void llama_model_looptrans::graph::build_gdn_shadow(
+         llm_graph_input_rs * inp,
+         int                  il,
+         const gdn_saved &    saved) {
+-    GGML_ASSERT(saved.qkv != nullptr && saved.beta != nullptr && saved.alpha != nullptr);
++    GGML_ASSERT(saved.qkv != nullptr && saved.beta != nullptr && saved.gate != nullptr);
+     // advances conv/GDN state with the frozen projections of the last full pass
+     // (V2 shadow-skip semantics), drops out_proj/FFN and leaves the hidden state unchanged
+-    ggml_tensor * out = build_gdn_proj_recurrence(inp, il, saved.qkv, saved.beta, saved.alpha, nullptr, false);
+-    GGML_UNUSED(out);
++    build_gdn_recurrence_only(inp, il, saved.qkv, saved.beta, saved.gate);
+ }
+ ggml_tensor * llama_model_looptrans::graph::build_halt_hazard(
+         const llama_looptrans_block & blk,
+@@ -1078,7 +1080,13 @@ ggml_tensor * llama_model_looptrans::graph::build_loop_block_dynamic(
+         target = ggml_add(ctx0, d_in, ggml_scale_bias(ctx0, miss, (float) canon, 0.0f));
+     }
+ 
+-    std::vector<gdn_saved> saved(blk.len);
++    // The masked path selects raw projections before applying the gate transforms.
++    struct raw_projections {
++        ggml_tensor * qkv   = nullptr;
++        ggml_tensor * beta  = nullptr;
++        ggml_tensor * alpha = nullptr;
++    };
++    std::vector<raw_projections> saved(blk.len);
+     std::vector<ggml_tensor *> h_passes;
+     std::vector<ggml_tensor *> hazards;
+     h_passes.reserve(R);
+@@ -1144,7 +1152,7 @@ ggml_tensor * llama_model_looptrans::graph::build_loop_block_dynamic(
+             saved[j].beta  = beta_eff;
+             saved[j].alpha = alpha_eff;
+ 
+-            ggml_tensor * attn_out = build_gdn_proj_recurrence(inp_recr, il, qkv_eff, beta_eff, alpha_eff, z, true);
++            ggml_tensor * attn_out = build_gdn_proj_recurrence(inp_recr, il, qkv_eff, beta_eff, alpha_eff, z, nullptr);
+             ggml_tensor * attn_res = ggml_add(ctx0, attn_out, layer_in);
+             cb(attn_res, "attn_residual", il);
+ 
+@@ -1377,7 +1385,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_looptrans::graph::build_qkvz
+     return { qkv_2d, z_2d };
+ }
+ 
+-std::pair<ggml_tensor *, ggml_tensor *> llama_model_looptrans::graph::build_beta_alpha_2d(
++std::pair<ggml_tensor *, ggml_tensor *> llama_model_looptrans::graph::build_gdn_gates_2d(
+         ggml_tensor * input,
+         int           il) {
+     const int64_t n_rows      = input->ne[1];
+@@ -1396,7 +1404,22 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_looptrans::graph::build_beta
+     }
+     cb(beta_2d, "beta", il);
+     cb(alpha_2d, "alpha", il);
+-    return { beta_2d, alpha_2d };
++    return build_gdn_gates(il, beta_2d, alpha_2d);
++}
++
++ggml_tensor * llama_model_looptrans::graph::build_gdn_recurrence_2d(
++        llm_graph_input_rs * inp,
++        int                  il,
++        const gdn_saved_2d & saved) {
++    const int64_t nt = ubatch.n_seq_tokens;
++    const int64_t ns = ubatch.n_seqs;
++    const int64_t nh = hparams.ssm_dt_rank;
++    // QKV can be a strided slice of a fused QKVZ projection.
++    ggml_tensor * qkv = ggml_view_3d(ctx0, saved.qkv, saved.qkv->ne[0], nt, ns,
++            saved.qkv->nb[1], saved.qkv->nb[1] * nt, 0);
++    ggml_tensor * beta = ggml_reshape_4d(ctx0, saved.beta, 1, nh, nt, ns);
++    ggml_tensor * gate = ggml_reshape_4d(ctx0, saved.gate, 1, nh, nt, ns);
++    return build_gdn_recurrence_only(inp, il, qkv, beta, gate);
+ }
+ 
+ ggml_tensor * llama_model_looptrans::graph::build_loop_pass_full(
+@@ -1429,28 +1452,20 @@ ggml_tensor * llama_model_looptrans::graph::build_loop_pass_full(
+         ggml_tensor * normed = build_norm(cur, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+         cb(normed, "attn_norm", il);
+ 
+-        auto [qkv_2d, z_2d]       = build_qkvz_2d(normed, il);
+-        auto [beta_2d, alpha_2d]  = build_beta_alpha_2d(normed, il);
++        auto [qkv_2d, z_2d]     = build_qkvz_2d(normed, il);
++        auto [beta_2d, gate_2d] = build_gdn_gates_2d(normed, il);
++        const gdn_saved_2d inputs = { qkv_2d, beta_2d, gate_2d };
+ 
+         if (scratch_dst_views != nullptr) {
+-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, qkv_2d,   scratch_dst_views[j].qkv));
+-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, beta_2d,  scratch_dst_views[j].beta));
+-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, alpha_2d, scratch_dst_views[j].alpha));
++            ggml_build_forward_expand(gf, ggml_cpy(ctx0, qkv_2d,  scratch_dst_views[j].qkv));
++            ggml_build_forward_expand(gf, ggml_cpy(ctx0, beta_2d, scratch_dst_views[j].beta));
++            ggml_build_forward_expand(gf, ggml_cpy(ctx0, gate_2d, scratch_dst_views[j].gate));
+         }
+         if (save_out != nullptr) {
+-            save_out[j].qkv   = qkv_2d;
+-            save_out[j].beta  = beta_2d;
+-            save_out[j].alpha = alpha_2d;
++            save_out[j] = inputs;
+         }
+ 
+-        ggml_tensor * qkv_3d = ggml_view_3d(ctx0, qkv_2d, qkv_2d->ne[0], n_seq_tokens, n_seqs,
+-                qkv_2d->nb[1], qkv_2d->nb[1] * n_seq_tokens, 0);
+-        ggml_tensor * beta_4d = ggml_view_4d(ctx0, beta_2d, 1, num_v_heads, n_seq_tokens, n_seqs,
+-                ggml_element_size(beta_2d), beta_2d->nb[1], beta_2d->nb[1] * n_seq_tokens, 0);
+-        ggml_tensor * alpha_3d = ggml_view_3d(ctx0, alpha_2d, num_v_heads, n_seq_tokens, n_seqs,
+-                alpha_2d->nb[1], alpha_2d->nb[1] * n_seq_tokens, 0);
+-
+-        ggml_tensor * gdn_out_4d = build_gdn_recurrence_only(inp_recr, il, qkv_3d, beta_4d, alpha_3d);
++        ggml_tensor * gdn_out_4d = build_gdn_recurrence_2d(inp_recr, il, inputs);
+         ggml_tensor * gdn_out_3d = ggml_reshape_3d(ctx0, gdn_out_4d, head_v_dim, num_v_heads, n_tok);
+         ggml_tensor * attn_out   = build_gdn_out_proj(il, gdn_out_3d, z_2d, n_tok);
+ 
+@@ -1515,32 +1530,25 @@ llama_model_looptrans::graph::compacted_pass_out llama_model_looptrans::graph::b
+         ggml_tensor * normed_act = build_norm(cur_act, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+         cb(normed_act, "attn_norm", il);
+ 
+-        auto [qkv_act_2d, z_act_2d]      = build_qkvz_2d(normed_act, il);
+-        auto [beta_act_2d, alpha_act_2d] = build_beta_alpha_2d(normed_act, il);
+-
+-        GGML_ASSERT(saved_in_out[j].qkv != nullptr && saved_in_out[j].beta != nullptr && saved_in_out[j].alpha != nullptr);
+-        ggml_tensor * dst_qkv   = in_place ? saved_in_out[j].qkv   : ggml_dup(ctx0, saved_in_out[j].qkv);
+-        ggml_tensor * dst_beta  = in_place ? saved_in_out[j].beta  : ggml_dup(ctx0, saved_in_out[j].beta);
+-        ggml_tensor * dst_alpha = in_place ? saved_in_out[j].alpha : ggml_dup(ctx0, saved_in_out[j].alpha);
+-
+-        ggml_tensor * qkv_eff_2d   = ggml_set_rows(ctx0, dst_qkv,   qkv_act_2d,   active_ids);
+-        ggml_tensor * beta_eff_2d  = ggml_set_rows(ctx0, dst_beta,  beta_act_2d,  active_ids);
+-        ggml_tensor * alpha_eff_2d = ggml_set_rows(ctx0, dst_alpha, alpha_act_2d, active_ids);
+-
++        auto [qkv_act_2d, z_act_2d]     = build_qkvz_2d(normed_act, il);
++        auto [beta_act_2d, gate_act_2d] = build_gdn_gates_2d(normed_act, il);
++
++        // Only active rows get new gates. Frozen rows retain the last full values.
++        auto update = [&](ggml_tensor * saved, ggml_tensor * active) {
++            GGML_ASSERT(saved != nullptr);
++            ggml_tensor * dst = in_place ? saved : ggml_dup(ctx0, saved);
++            return ggml_set_rows(ctx0, dst, active, active_ids);
++        };
++        const gdn_saved_2d inputs = {
++            update(saved_in_out[j].qkv,  qkv_act_2d),
++            update(saved_in_out[j].beta, beta_act_2d),
++            update(saved_in_out[j].gate, gate_act_2d),
++        };
+         if (!in_place) {
+-            saved_in_out[j].qkv   = qkv_eff_2d;
+-            saved_in_out[j].beta  = beta_eff_2d;
+-            saved_in_out[j].alpha = alpha_eff_2d;
++            saved_in_out[j] = inputs;
+         }
+ 
+-        ggml_tensor * qkv_3d = ggml_view_3d(ctx0, qkv_eff_2d, qkv_eff_2d->ne[0], n_seq_tokens, n_seqs,
+-                qkv_eff_2d->nb[1], qkv_eff_2d->nb[1] * n_seq_tokens, 0);
+-        ggml_tensor * beta_4d = ggml_view_4d(ctx0, beta_eff_2d, 1, num_v_heads, n_seq_tokens, n_seqs,
+-                ggml_element_size(beta_eff_2d), beta_eff_2d->nb[1], beta_eff_2d->nb[1] * n_seq_tokens, 0);
+-        ggml_tensor * alpha_3d = ggml_view_3d(ctx0, alpha_eff_2d, num_v_heads, n_seq_tokens, n_seqs,
+-                alpha_eff_2d->nb[1], alpha_eff_2d->nb[1] * n_seq_tokens, 0);
+-
+-        ggml_tensor * gdn_out_4d     = build_gdn_recurrence_only(inp_recr, il, qkv_3d, beta_4d, alpha_3d);
++        ggml_tensor * gdn_out_4d     = build_gdn_recurrence_2d(inp_recr, il, inputs);
+         ggml_tensor * gdn_out_2d     = ggml_reshape_2d(ctx0, gdn_out_4d, head_v_dim * num_v_heads, n_tok);
+         ggml_tensor * gdn_out_act_2d = ggml_get_rows(ctx0, gdn_out_2d, active_ids);
+         ggml_tensor * gdn_out_act_3d = ggml_reshape_3d(ctx0, gdn_out_act_2d, head_v_dim, num_v_heads, n_act);
+@@ -1582,23 +1590,9 @@ void llama_model_looptrans::graph::build_loop_pass_shadow_2d(
+         const llama_looptrans_block & blk,
+         uint32_t                      r,
+         const gdn_saved_2d *          saved_2d) {
+-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+-    const int64_t n_seqs       = ubatch.n_seqs;
+-    const int64_t num_v_heads  = hparams.ssm_dt_rank;
+-
+     for (uint32_t j = 0; j < blk.len; ++j) {
+         const int il = (int) (blk.slot_base + r * blk.len + j);
+-        GGML_ASSERT(saved_2d[j].qkv != nullptr && saved_2d[j].beta != nullptr && saved_2d[j].alpha != nullptr);
+-
+-        ggml_tensor * qkv_3d = ggml_view_3d(ctx0, saved_2d[j].qkv, saved_2d[j].qkv->ne[0], n_seq_tokens, n_seqs,
+-                saved_2d[j].qkv->nb[1], saved_2d[j].qkv->nb[1] * n_seq_tokens, 0);
+-        ggml_tensor * beta_4d = ggml_view_4d(ctx0, saved_2d[j].beta, 1, num_v_heads, n_seq_tokens, n_seqs,
+-                ggml_element_size(saved_2d[j].beta), saved_2d[j].beta->nb[1], saved_2d[j].beta->nb[1] * n_seq_tokens, 0);
+-        ggml_tensor * alpha_3d = ggml_view_3d(ctx0, saved_2d[j].alpha, num_v_heads, n_seq_tokens, n_seqs,
+-                saved_2d[j].alpha->nb[1], saved_2d[j].alpha->nb[1] * n_seq_tokens, 0);
+-
+-        ggml_tensor * out = build_gdn_recurrence_only(inp_recr, il, qkv_3d, beta_4d, alpha_3d);
+-        GGML_UNUSED(out);
++        build_gdn_recurrence_2d(inp_recr, il, saved_2d[j]);
+     }
+ }
+ 
+@@ -1624,10 +1618,10 @@ void llama_model_looptrans::graph::build_staged(const lt_stage_plan & st) {
+         for (uint32_t j = 0; j < blk.len; ++j) {
+             ggml_tensor * sq = st.scratch->saved_qkv[bank][j];
+             ggml_tensor * sb = st.scratch->saved_beta[bank][j];
+-            ggml_tensor * sa = st.scratch->saved_alpha[bank][j];
++            ggml_tensor * sg = st.scratch->saved_gate[bank][j];
+             views[j].qkv   = ggml_view_2d(ctx0, sq, conv_dim,  n_tok, sq->nb[1], 0);
+             views[j].beta  = ggml_view_2d(ctx0, sb, n_v_heads, n_tok, sb->nb[1], 0);
+-            views[j].alpha = ggml_view_2d(ctx0, sa, n_v_heads, n_tok, sa->nb[1], 0);
++            views[j].gate  = ggml_view_2d(ctx0, sg, n_v_heads, n_tok, sg->nb[1], 0);
+         }
+         return views;
+     };
+diff --git a/src/models/models.h b/src/models/models.h
+index 6092dc8..f900b46 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3074,16 +3074,17 @@ struct llama_model_looptrans : public llama_model_qwen35 {
+     struct graph : public llm_build_delta_net_base {
+         graph(const llm_graph_params & params);
+     private:
++        // Inputs to the recurrence, after the pointwise gate transforms.
+         struct gdn_saved {
+             ggml_tensor * qkv   = nullptr;
+             ggml_tensor * beta  = nullptr;
+-            ggml_tensor * alpha = nullptr;
++            ggml_tensor * gate  = nullptr;
+         };
+ 
+         struct gdn_saved_2d {
+             ggml_tensor * qkv   = nullptr; // F32 [conv_dim, n_tokens]
+             ggml_tensor * beta  = nullptr; // F32 [num_v_heads, n_tokens]
+-            ggml_tensor * alpha = nullptr; // F32 [num_v_heads, n_tokens]
++            ggml_tensor * gate  = nullptr; // F32 [num_v_heads, n_tokens]
+         };
+ 
+         struct compacted_pass_out {
+@@ -3108,7 +3109,9 @@ struct llama_model_looptrans : public llama_model_qwen35 {
+ 
+         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(ggml_tensor * input, int il);
+ 
+-        // run the gated-delta-net recurrence from precomputed projections (full=true builds the output)
++        std::pair<ggml_tensor *, ggml_tensor *> build_gdn_gates(int il, ggml_tensor * beta_raw, ggml_tensor * alpha_raw);
++
++        // Run a full GDN layer, optionally retaining the inputs for shadow passes.
+         ggml_tensor * build_gdn_proj_recurrence(
+                 llm_graph_input_rs * inp,
+                 int il,
+@@ -3116,7 +3119,7 @@ struct llama_model_looptrans : public llama_model_qwen35 {
+                 ggml_tensor * beta_raw,
+                 ggml_tensor * alpha_raw,
+                 ggml_tensor * z,
+-                bool full);
++                gdn_saved * save_out);
+ 
+         // full transformer layer (attention/GDN + residual + FFN + residual); saves GDN projections
+         ggml_tensor * build_layer_body(
+@@ -3150,13 +3153,14 @@ struct llama_model_looptrans : public llama_model_qwen35 {
+ 
+         // 2D GDN projection/recurrence/output helpers supporting arbitrary row counts (n_tokens or n_active)
+         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz_2d(ggml_tensor * input, int il);
+-        std::pair<ggml_tensor *, ggml_tensor *> build_beta_alpha_2d(ggml_tensor * input, int il);
++        std::pair<ggml_tensor *, ggml_tensor *> build_gdn_gates_2d(ggml_tensor * input, int il);
+         ggml_tensor * build_gdn_recurrence_only(
+                 llm_graph_input_rs * inp,
+                 int il,
+                 ggml_tensor * qkv_3d,
+                 ggml_tensor * beta_4d,
+-                ggml_tensor * alpha_3d);
++                ggml_tensor * gate_4d);
++        ggml_tensor * build_gdn_recurrence_2d(llm_graph_input_rs * inp, int il, const gdn_saved_2d & saved);
+         ggml_tensor * build_gdn_out_proj(int il, ggml_tensor * gdn_out_3d, ggml_tensor * z_2d, int64_t n_rows);
+ 
+         ggml_tensor * build_loop_pass_full(
+-- 
+2.34.1
+

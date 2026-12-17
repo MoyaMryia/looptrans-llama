@@ -1,0 +1,45 @@
+From 68730f12cb4796c50527598627e70a4e93b99fcc Mon Sep 17 00:00:00 2001
+From: MoyaMryia <MryiaMoya@outlook.com>
+Date: Thu, 17 Dec 2026 15:56:32 +0800
+Subject: [PATCH 10/11] looptrans: read in-place recurrent states directly from
+ the cache
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Reuse the memory context’s in-place check to omit empty clears, gathers and copies for R/S rows. Keep the input view and the F16 widening cast. Snapshots, ReplaySSM, new sequences and moved states use the existing path.
+
+Assisted-by: GPT-6
+---
+ src/llama-graph.cpp | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 33c9046..6178b16 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4352,6 +4352,21 @@ ggml_tensor * llm_graph_context::build_rs(
+     // the cache may be stored at a narrower type (e.g. F16), the readers below convert to F32
+     GGML_ASSERT(get_state_rows || !from_cache || s->type == GGML_TYPE_F32 || s->type == GGML_TYPE_F16);
+ 
++    // LoopTrans rebuilds several graphs per token. When get_rs_in_place() has
++    // ruled out resets, moves and extra cells, every fill/gather/copy in the
++    // generic reader would have zero rows. Keep the shared index view in the
++    // graph once so the normal input setter still has an allocated s_copy.
++    if (model.arch == LLM_ARCH_LOOPTRANS && in_place && from_cache && !inp->has_rep) {
++        GGML_ASSERT(inp->s_copy_rows->ne[0] == 0 && s->ne[0] == state_size);
++        ggml_build_forward_expand(gf, inp->s_copy_rows);
++        ggml_tensor * rows = ggml_view_2d(ctx0, s, state_size, n_seqs, s->nb[1], kv_state->get_head() * s->nb[1]);
++        if (rows->type != GGML_TYPE_F32) {
++            rows = ggml_cast(ctx0, rows, GGML_TYPE_F32);
++        }
++        ggml_build_forward_expand(gf, rows);
++        return rows;
++    }
++
+     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
+     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
+     ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : from_cache ? inp->s_copy_rows : inp->s_copy;
+-- 
+2.34.1
+
